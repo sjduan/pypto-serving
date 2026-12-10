@@ -213,6 +213,52 @@ def test_json_and_sse_generation(stream):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ["committed", "reserved", "stale", "completed_json"])
+def test_prefill_disconnect_keeps_only_confirmed_decode(stage):
+    async def run():
+        cfg = config()
+        binding = None
+        decode_http = asyncio.Event()
+
+        class StoppedPrefill(Peers):
+            async def handle(self, req):
+                nonlocal binding
+                if req.url.path == "/v1/completions" and req.url.host == "p0":
+                    binding = json.loads(req.headers["x-pd-context"])["binding"]
+                    await decode_http.wait()
+                    raise httpx.RemoteProtocolError("Prefill stopped before its reply")
+                if req.url.path.startswith("/internal/pd/requests/"):
+                    assert req.url.path.endswith(binding["request"])
+                    node = dict(zip(("node_id", "boot", "registry"), binding["decode"]))
+                    if stage == "stale":
+                        node["boot"] = "replacement"
+                    return httpx.Response(200, json=dict(request=binding["request"], node=node,
+                        reservation=dict(state="CONSTRUCTING" if stage == "reserved" else "IN_USE"),
+                        execution=dict(source_stop_confirmed=stage != "reserved", cancelled=False, error=None)))
+                result = await super().handle(req)
+                if req.url.path == "/v1/completions":
+                    decode_http.set()
+                return result
+
+        peers = StoppedPrefill(cfg)
+        router = peers.router(cfg)
+        async with router.app.router.lifespan_context(router.app):
+            stream = stage != "completed_json"
+            response = await router.proxy.forward(request({"stream": stream}), "/v1/completions")
+            if stage in ("reserved", "stale"):
+                assert response.status_code == 502
+                assert any(path.endswith("/abort") for _, path in peers.calls)
+            elif stream:
+                assert response.status_code == 200
+                body = "".join([part async for part in response.body_iterator])
+                assert "answer" in body and body.endswith("data: [DONE]\n\n")
+            else:
+                assert response.status_code == 200
+                assert json.loads(response.body)["choices"][0]["text"] == "answer"
+            assert_idle(router)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("timeout", [
     pytest.param(httpx.ReadTimeout("busy with a long-input burst"), id="httpx-read-timeout"),
     pytest.param(asyncio.TimeoutError(), id="probe-deadline"),

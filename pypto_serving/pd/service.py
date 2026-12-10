@@ -791,30 +791,33 @@ class Service:
         entry.prepared.set()
         entry.transferred.set()
         if isinstance(error, TransferError) and error.uncertain:
-            if (self.role == "decode" and entry.pending is not None
-                    and self.cache.group_cache_reservation(entry.binding.request) is not None):
+            receive_quarantine = (self.role == "decode" and entry.pending is not None
+                                  and self.cache.group_cache_reservation(entry.binding.request) is not None)
+            if receive_quarantine:
                 # The source can only write this Plan's fenced lease. Other
                 # Decode requests can use disjoint pages and state slots.
                 self.cache.quarantine_group_cache(entry.binding.request)
                 entry.error = PrefillReplay(entry.binding.request, uncertain=True)
-                if entry.quarantine_task is None:
-                    entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
             else:
                 self.gated = True
                 if self.cache.tiering is not None:
                     self.cache.tiering.wake()
+            source_quarantine = self.role == "prefill" and entry.binding.request in self.pins.active
+            if entry.quarantine_task is None and (receive_quarantine or source_quarantine):
+                entry.quarantine_task = asyncio.create_task(self._expire_quarantine(entry))
         self.observe("request.error", entry, error=type(error).__name__,
                      uncertain=isinstance(error, TransferError) and error.uncertain)
 
     async def _expire_quarantine(self, entry):
+        done = entry.retired if self.role == "prefill" else entry.source_done
         try:
-            await asyncio.wait_for(entry.source_done.wait(), QUARANTINE_RECLAIM_SECONDS)
+            await asyncio.wait_for(done.wait(), QUARANTINE_RECLAIM_SECONDS)
         except asyncio.TimeoutError:
-            if entry.source_done.is_set() or not self._write_pending(entry):
+            if done.is_set() or (self.role == "decode" and not self._write_pending(entry)):
                 return
             request = entry.binding.request
-            logger.warning("reclaiming PD quarantine after %ss without native stop proof request=%s",
-                           QUARANTINE_RECLAIM_SECONDS, request)
+            logger.warning("reclaiming PD %s quarantine after %ss without native stop proof request=%s",
+                           self.role, QUARANTINE_RECLAIM_SECONDS, request)
             try:
                 await self.abort(entry, quarantine_expired=True)
             except Exception:
@@ -825,6 +828,15 @@ class Service:
         if self.cache.tiering is not None:
             self.cache.tiering.cancel(entry.binding.request)
         if self.role == "prefill":
+            if quarantine_expired:
+                request = entry.binding.request
+                try:
+                    await self.core.abort_request(request)
+                finally:
+                    if request in self.pins.active:
+                        self.pins.release(request)
+                    self.finish(entry)
+                return
             if entry.continuation is None and entry.task is not None:
                 entry.task.cancel()  # Input preparation or peer setup has not begun a handoff.
             queue = self.chunks.get(entry.binding.request)

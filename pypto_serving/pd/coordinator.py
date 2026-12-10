@@ -424,12 +424,30 @@ class PDCoordinator:
                 await asyncio.gather(available, disconnected, return_exceptions=True)
         raise _reservation_timeout()
 
+    async def _decode_status(self, endpoint, binding, budget):
+        url = endpoint.base_url + "/internal/pd/requests/" + binding.request
+        probe = asyncio.create_task(self.probe_client.get(url, timeout=self._timeout(budget, control=True)))
+        try:
+            done, _ = await asyncio.wait((probe,), timeout=budget)
+            reply = probe.result() if done else None
+            value = reply.json() if reply is not None and reply.is_success else None
+        except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError):
+            return None
+        finally:
+            probe.cancel()
+            await asyncio.gather(probe, return_exceptions=True)
+        if isinstance(value, dict) and value.get("request") == binding.request:
+            node = value.get("node")
+            if (isinstance(node, dict)
+                    and tuple(node.get(field) for field in ("node_id", "boot", "registry")) == binding.decode):
+                return value
+        return None
+
     async def _watch_reservation(self, endpoint, binding, waiter, deadline):
         # Non-streaming responses have no response headers at reservation time.
         # Probe a protected head periodically, or make a final observation
         # before expiry. An inconclusive status cannot retire a dispatched POST.
         loop = asyncio.get_running_loop()
-        url = endpoint.base_url + "/internal/pd/requests/" + binding.request
         delay = (RETRY_INTERVAL if self.reservations.protected is waiter
                  else max(0, deadline - loop.time() - RETRY_INTERVAL))
         while (remaining := deadline - loop.time()) > 0:
@@ -437,22 +455,12 @@ class PDCoordinator:
             budget = min(RETRY_INTERVAL, deadline - loop.time())
             if budget <= 0:
                 break
-            probe = asyncio.create_task(self.probe_client.get(url, timeout=self._timeout(budget, control=True)))
-            try:
-                done, _ = await asyncio.wait((probe,), timeout=budget)
-                reply = probe.result() if done else None
-                value = reply.json() if reply is not None and reply.is_success else None
-            except (ValueError, OSError, httpx.HTTPError, asyncio.TimeoutError):
-                value = None
-            finally:
-                probe.cancel()
-                await asyncio.gather(probe, return_exceptions=True)
+            value = await self._decode_status(endpoint, binding, budget)
             if loop.time() >= deadline:
                 break
-            if isinstance(value, dict) and value.get("request") == binding.request:
-                node, lease, worker = (value.get(field) for field in ("node", "reservation", "worker"))
-                if (all(isinstance(part, dict) for part in (node, lease, worker))
-                        and tuple(node.get(field) for field in ("node_id", "boot", "registry")) == binding.decode
+            if value is not None:
+                lease, worker = value.get("reservation"), value.get("worker")
+                if (isinstance(lease, dict) and isinstance(worker, dict)
                         and lease.get("state") in ("CONSTRUCTING", "READY", "IN_USE")
                         and worker.get("state_reservation_confirmed") is True):
                     self.reservations.leave(waiter)
@@ -472,6 +480,7 @@ class PDCoordinator:
         finished = False
         retired = False
         placed = False
+        handoff_confirmed = False
 
         async def before_close():
             nonlocal retired
@@ -504,7 +513,30 @@ class PDCoordinator:
 
         retirement = Retirement(self.active, owner, release_all, before_close)
 
+        async def decode_committed():
+            # Successful JSON headers already require Decode to have generated its result.
+            def completed_json():
+                return (not payload["stream"] and d_task.done() and not d_task.cancelled()
+                        and d_task.exception() is None and d_task.result().status_code == 200)
+
+            if completed_json():
+                return True
+            budget = min(PROBE_TIMEOUT_SECONDS, admission_deadline - loop.time())
+            if budget <= 0:
+                return False
+            status = await self._decode_status(endpoints[1], binding, budget)
+            if status is None:
+                return completed_json()
+            lease, execution = status.get("reservation"), status.get("execution")
+            return (isinstance(lease, dict) and isinstance(execution, dict)
+                    and lease.get("state") in ("READY", "IN_USE")
+                    and execution.get("source_stop_confirmed") is True
+                    and execution.get("cancelled") is False and execution.get("error") is None) or completed_json()
+
         async def ready():
+            nonlocal handoff_confirmed
+            if handoff_confirmed:
+                return
             if not p_task.done():
                 disconnected = asyncio.create_task(wait_for_disconnect(request))
                 try:
@@ -518,18 +550,24 @@ class PDCoordinator:
                 finally:
                     disconnected.cancel()
                     await asyncio.gather(disconnected, return_exceptions=True)
-            result = await p_task
-            if result.status_code != 200:
-                error = _upstream_error(result, before_placement=not placed, request_id=binding.request)
-                if isinstance(error, _PrefillReplay) and error.uncertain and self.nodes.get(p.node_id) == p:
-                    self._unready(p.node_id)  # The current Prefill owner has gated itself.
-                raise error
             try:
-                valid = result.json() == {"request": binding.request, "status": "ready"}
-            except ValueError:
-                valid = False
-            if not valid:
-                raise RouterError(503, "pd_protocol_error", "Prefill returned an invalid handoff confirmation")
+                result = await p_task
+            except (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                if not await decode_committed():
+                    raise
+            else:
+                if result.status_code != 200:
+                    error = _upstream_error(result, before_placement=not placed, request_id=binding.request)
+                    if isinstance(error, _PrefillReplay) and error.uncertain and self.nodes.get(p.node_id) == p:
+                        self._unready(p.node_id)  # The current Prefill owner has gated itself.
+                    raise error
+                try:
+                    valid = result.json() == {"request": binding.request, "status": "ready"}
+                except ValueError:
+                    valid = False
+                if not valid:
+                    raise RouterError(503, "pd_protocol_error", "Prefill returned an invalid handoff confirmation")
+            handoff_confirmed = True
             if waiter is not None:
                 self.reservations.leave(waiter)
 
@@ -587,7 +625,7 @@ class PDCoordinator:
                 raise error
             if waiter is not None:
                 self.reservations.leave(waiter)
-            # The response and its body remain private until Prefill confirms the handoff.
+            # Keep the response private until the handoff is confirmed.
             # This is the last point where the whole attempt can be replayed transparently.
             await ready()
             if not streaming:

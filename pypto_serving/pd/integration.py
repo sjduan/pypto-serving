@@ -397,9 +397,9 @@ class Application:
 
 
 def run(args, engine_config, generate):
-    import uvicorn
     from pypto_serving.tools.profile import configure_profiler
-    from pypto_serving.serving.utils.env import configure_runtime_logging, graceful_shutdown_timeout_seconds
+    from pypto_serving.serving.utils.env import configure_runtime_logging
+    from .shutdown import adopt_orphan_workers, serve
     from .transfer import provider_class
     from pypto_serving.model.tokenizer import load_tokenizer
     if args.prompt or not args.pd_config:
@@ -416,7 +416,7 @@ def run(args, engine_config, generate):
     endpoint = config.endpoint(args.pd_role, args.pd_node_id)
     if args.port != endpoint.port:
         raise ValueError("HTTP --port must equal this node's configured port")
+    adopt_orphan_workers()
     application = Application(engine_config, config, args.pd_role, endpoint,
                               load_tokenizer(engine_config.model_dir), generate)
-    uvicorn.run(application.app, host=args.host, port=args.port,
-                timeout_graceful_shutdown=max(1, round(graceful_shutdown_timeout_seconds())))
+    serve(application, args.host, args.port)

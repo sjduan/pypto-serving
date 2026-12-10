@@ -665,8 +665,11 @@ def test_final_completion_retires_cancelled_decode():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["compute", "drained", "unknown"])
-def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
+@pytest.mark.parametrize("failure", ["compute", "drained", "unknown", "decode_disconnect"])
+def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure, monkeypatch):
+    if failure == "unknown":
+        monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", .2)
+
     async def run():
         case = handoff(256)
         destination, entry, first = case.destination, case.entry, case.plans[0]
@@ -693,12 +696,15 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
             if failure == "compute":
                 await asyncio.wait_for(completed.wait(), 2)
                 raise RuntimeError("second prefill chunk failed")
+            if failure == "decode_disconnect":
+                await asyncio.wait_for(completed.wait(), 2)
+                session_done.set_result(None)
             await local_retired.wait()
 
         core = SimpleNamespace(kv_cache_manager=case.p, is_ready=lambda: True,
                                add_request=prefill, abort_request=AsyncMock(side_effect=lambda _: local_retired.set()))
         progress = SimpleNamespace(wait=AsyncMock(return_value=Completion(digest(first), first.units)))
-        if failure != "compute":
+        if failure in ("drained", "unknown"):
             progress.wait.side_effect = TransferError("write failed", uncertain=failure == "unknown")
         source = Service(config, config.endpoint("prefill"), "prefill", destination.adapter, core, progress)
         source.node, source.geometry = case.nodes[0], case.source_geometry
@@ -717,6 +723,8 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
         source.worker = source_worker
 
         async def rpc(operation, payload):
+            if session_done.done():
+                raise ConnectionError("Decode stopped")
             if operation == "begin":
                 reservation = entry.reservation
                 return msgspec.to_builtins(Placement(request, 0, reservation.partition,
@@ -734,16 +742,22 @@ def test_prefill_failure_after_first_chunk_retires_decode_reservation(failure):
 
         source.peers.use = peer
         sending = source.register_http(entry.binding, {})
-        expected = PrefillReplay if failure == "drained" else RuntimeError
+        expected = (ConnectionError if failure == "decode_disconnect" else
+                    PrefillReplay if failure == "drained" else RuntimeError)
         with pytest.raises(expected) as caught:
             await asyncio.wait_for(source.prefill(sending, entry.continuation, destination.node), 3)
         assert isinstance(caught.value, PrefillReplay) == (failure in ("drained", "unknown"))
         if failure == "unknown":
             assert caught.value.uncertain and source.gated and destination.is_ready() and request in source.pins.active
             assert case.d.group_cache_reservation(request).state.value == "QUARANTINED"
-            local_retired.set()
+            await asyncio.wait_for(sending.quarantine_task, 1)
+            assert request not in source.pins.active and not source.requests and sending.retired.is_set()
+            assert local_retired.is_set() and not source.is_ready()
             return
         assert source.is_ready() and not source.requests and not source.pins.active
+        if failure == "decode_disconnect":
+            assert local_retired.is_set()
+            return
         if failure == "drained":
             assert submitted == [first, first]
         assert entry.source_done.is_set() and case.d.group_cache_reservation(request) is None

@@ -162,8 +162,7 @@ class Session:
             if self._worker_started:
                 await asyncio.gather(*(asyncio.to_thread(owner.stop) for owner in self.owners
                                        if owner.started.value and not owner.stopped.value))
-            self.pool.close()
-            self.copy_library.cleanup()
+            self.release_storage()
             return
         drained = False
         try:
@@ -188,10 +187,14 @@ class Session:
                     self.cache.tier.error = error
                     raise
                 logger.exception("DDR backend shutdown also failed; preserving the drain error")
-        self.pool.close()
-        self.copy_library.cleanup()
+        self.release_storage()
         self.cache.tier.finish_close()
         self.core.kv_cache_manager.tiering = None
         if self.trace is not None:
             self.trace.emit("shutdown", resources_closed=True)
         logger.info("kv_offload_closed counters=%s", self.cache.tier.counters)
+
+    def release_storage(self):
+        """Release the local pool and its helper after copy owners have stopped."""
+        self.pool.close()
+        self.copy_library.cleanup()
