@@ -19,10 +19,10 @@ from pathlib import Path
 import signal
 import time
 
-from pypto_serving.serving.engine.async_engine import WORKER_KILL_GRACE_SECONDS
-
 logger = logging.getLogger(__name__)
 PR_SET_CHILD_SUBREAPER = 36
+# The driver can take several seconds to retire chip owners after SIGKILL.
+PD_WORKER_REAP_TIMEOUT_SECONDS = 30.0
 
 
 def adopt_orphan_workers():
@@ -58,7 +58,7 @@ def _workers():
 
 
 def _kill_workers():
-    deadline = time.monotonic() + WORKER_KILL_GRACE_SECONDS
+    deadline = time.monotonic() + PD_WORKER_REAP_TIMEOUT_SECONDS
     signalled = set()
     while workers := tuple(_workers()):
         for pid, start, state in workers:
