@@ -553,9 +553,11 @@ def test_status_reads_current_lease_without_changing_cache():
     assert s.status("missing")["reservation"] == {"present": False, "state": None}
 
 
-@pytest.mark.parametrize("retirement", ["stop", "late_completion", "completion_race", "expiry"])
+@pytest.mark.parametrize("retirement", ["stop", "late_completion", "completion_race", "expiry", "expiry_late_stop",
+                                        "closing_expiry"])
 def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
-    if retirement in ("completion_race", "expiry"):
+    expires = retirement in ("expiry", "expiry_late_stop", "closing_expiry")
+    if expires or retirement == "completion_race":
         monkeypatch.setattr("pypto_serving.pd.service.QUARANTINE_RECLAIM_SECONDS", 0)
 
     async def run():
@@ -566,7 +568,7 @@ def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
             s.register_http(cancelled, {})
         binding = Binding.create(p, d, {})
         entry = s.register_http(binding, {})
-        entry.response_closed = retirement != "expiry"
+        entry.response_closed = not expires
         entry.state_task = asyncio.create_task(asyncio.sleep(0))
         s.worker = AsyncMock()
         entry.reservation = s.cache.reserve_group_cache(binding.request, binding.request, 256, prompt_token_count=128)
@@ -600,24 +602,38 @@ def test_unknown_quarantine_reclaims_at_the_tail(retirement, monkeypatch):
                         await asyncio.wait_for(timer, 1)
                 s.worker.side_effect = worker
             await s.control(p, (), "complete", completion)
+        closing = asyncio.create_task(s.close()) if retirement == "closing_expiry" else None
         await asyncio.wait_for(timer, 1)
         assert s.status(binding.request)["reservation"] == {"present": False, "state": None}
         assert binding.request in s.terminal and not s.requests
-        assert entry.source_done.is_set() == (retirement != "expiry")
+        assert entry.source_done.is_set() == (not expires)
         assert queue.head is first_free
         block = queue.tail
         for block_id in reversed(entry.reservation.writable_block_ids_by_group["kv"]):
             assert block.block_id == block_id and block.ref_cnt == 0 and block.block_hash is None
             block = block.prev_free
         commands = [call.args for call in s.worker.await_args_list]
-        assert commands == ([] if retirement == "expiry" else [("release_write", dict(key=permit))]) + [
+        if closing is not None:
+            commands = [call for call in commands if call not in (("release_write", dict(key=permit)), ("release",))]
+        assert commands == ([] if expires else [("release_write", dict(key=permit))]) + [
             ("discard_state", binding.request)]
-        assert entry.transfer_permit == (permit if retirement == "expiry" else None)
-        if retirement == "expiry":
+        assert entry.transfer_permit == (permit if expires else None)
+        if expires:
             with pytest.raises(ValueError, match="terminal"):
                 await s.control(p, (), "complete", completion)
-            with pytest.raises(RuntimeError, match="uncertain handoffs"):
+            if retirement == "expiry_late_stop":
+                wrong = msgspec.structs.replace(binding, input_digest="0" * 64)
+                with pytest.raises(ValueError, match="expired receive binding"):
+                    await s.control(p, (), "abort", {"binding": msgspec.to_builtins(wrong), "stopped": True})
+                await s.control(p, (), "abort", {"binding": msgspec.to_builtins(binding), "stopped": True})
+                s.worker.assert_awaited_with("release_write", dict(key=permit))
                 await s.close()
+                s.worker.assert_awaited_with("release")
+            else:
+                await (closing if closing is not None else s.close())
+                assert [call.args for call in s.worker.await_args_list][-2:] == [
+                    ("release_write", dict(key=permit)), ("release",)]
+            assert not s.expired_receives and not entry.source_done.is_set()
     asyncio.run(run())
 
 

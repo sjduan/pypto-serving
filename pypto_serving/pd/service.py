@@ -84,6 +84,7 @@ class Request:
     state_slots: dict = field(default_factory=dict)
     admitted: bool = False
     worker_release_ack: asyncio.Event = field(default_factory=asyncio.Event)
+    retired: asyncio.Event = field(default_factory=asyncio.Event)
     completion_source: str | None = None
     transfer_permit: str | None = None
     quarantine_task: asyncio.Task | None = None
@@ -104,7 +105,7 @@ class Service:
         self.registry = None
         self.gated = False
         self.closing = False
-        self.unconfirmed_reclaim = False
+        self.expired_receives: dict[str, tuple[Binding, str]] = {}
         self.listener = None
         self.connections = set()
         self.link_lock = asyncio.Lock()
@@ -250,6 +251,7 @@ class Service:
             return
         self.chunks.pop(entry.binding.request, None)
         self.remember_terminal(entry.binding)
+        entry.retired.set()
         self.observe("finished", entry, cancelled=entry.cancelled, error=entry.error,
                      p_hit=entry.p_hit, d_hit=entry.reservation.prefix_hit_tokens
                      if entry.reservation is not None else 0)
@@ -541,8 +543,14 @@ class Service:
         if operation == "abort" and payload.get("stopped") is True:
             binding.check(self.node, self.role)
             if binding.request not in self.requests:
-                # Never admitted (including a capacity rejection): no write
-                # could be authorized, and abort must not allocate a new slot.
+                expired = self.expired_receives.get(binding.request)
+                if expired is not None:
+                    old_binding, permit = expired
+                    if binding != old_binding:
+                        raise ValueError("expired receive binding mismatch")
+                    await self.worker("release_write", dict(key=permit))
+                    self.expired_receives.pop(binding.request, None)
+                # A stop can also overtake admission. Do not allocate a slot.
                 self.remember_terminal(binding)
                 return {}
         entry = self.entry(binding, create=operation == "begin")
@@ -829,7 +837,6 @@ class Service:
             # HTTP cancellation is not proof for an authorized, pending Plan.
             return
         entry.quarantine_expired |= quarantine_expired
-        self.unconfirmed_reclaim |= quarantine_expired
         if stopped or not entry.quarantine_expired:
             entry.source_done.set()
         entry.pending = entry.pending_digest = None
@@ -846,6 +853,10 @@ class Service:
                 self.cache.retire_group_cache_reservation(entry.binding.request)
         if not entry.admitted:
             await self.discard_state(entry)
+        if stopped:
+            self.expired_receives.pop(entry.binding.request, None)
+        elif entry.quarantine_expired and entry.transfer_permit is not None:
+            self.expired_receives[entry.binding.request] = (entry.binding, entry.transfer_permit)
         if entry.quarantine_expired or entry.response_closed or not entry.http.is_set():
             self.finish(entry)
 
@@ -1142,7 +1153,13 @@ class Service:
             if retiring:
                 await asyncio.wait_for(asyncio.shield(asyncio.gather(*retiring, return_exceptions=True)),
                                        self.config.handoff_timeout)
-        if self.requests or self.pins.active or self.gated or self.link_probe is not None or self.unconfirmed_reclaim:
+        elif not self.has_decode_work():
+            quarantines = [entry.retired.wait() for entry in self.requests.values()
+                           if entry.quarantine_task is not None]
+            if quarantines:
+                await asyncio.wait_for(asyncio.gather(*quarantines),
+                                       QUARANTINE_RECLAIM_SECONDS + self.config.handoff_timeout)
+        if self.requests or self.pins.active or self.gated or self.link_probe is not None:
             raise RuntimeError("node has active/uncertain handoffs; retire it through external orchestration")
         if self.role == "prefill":
             await self.worker("release")
@@ -1156,4 +1173,9 @@ class Service:
                 writer.transport.abort()
             if self.listener is not None:
                 await self.listener.wait_closed()
+            # Release on the independent lane. The compute lane may be
+            # waiting for these permits in EPLB maintenance.
+            for request, (_, permit) in tuple(self.expired_receives.items()):
+                await self.worker("release_write", dict(key=permit))
+                self.expired_receives.pop(request, None)
             await self.worker("release")

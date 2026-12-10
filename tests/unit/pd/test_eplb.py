@@ -279,7 +279,12 @@ def test_uncertain_dma_keeps_receiver_permit_until_stop(monkeypatch, expired):
                 assert not destination.gate.enter(0)
                 replacement = "in:" + "0" * 64
                 assert destination.gate.reserve(replacement)
+                with pytest.raises(TransferError, match="unsafe or active owner"):
+                    await case.destination.close()
+                assert replacement in destination.gate.permits
                 destination.gate.release(replacement)
+                await case.destination.close()
+                assert not destination.gate.permits and not case.destination.expired_receives
             else:
                 await control("abort", stopped=True)
                 assert not destination.gate.permits
