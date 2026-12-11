@@ -15,18 +15,54 @@ The external documentation lives under [`docs/`](docs/index.md). Start with:
 
 ## Heterogeneous Prefill/Decode Deployment
 
-This DeepSeek V4 Flash DSpark K5 deployment uses two ARM64 Ascend A3 hosts
-with 16 NPUs each. Both model nodes use the same prepacked W8A8 checkpoint.
+This DeepSeek V4 Flash DSpark K5 image runs on two ARM64 Ascend A3 hosts with
+16 NPUs each. Use the same prepacked W8A8 checkpoint and PD configuration on
+both hosts. The image bundles Serving, Lib, PyPTO, Simpler, PTOAS, Mooncake,
+CANN, and common tools including Git, Vim, and tmux.
 
-| Role | Host | Attention DP | Attention TP | MoE EP | LM-head TP |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Prefill | A | 4 | 4 | 16 | 4 |
-| Decode | B | 16 | 1 | 16 | 4 |
-| Router | B | - | - | - | - |
+| Role | Host | Attention DP × TP | MoE EP | LM-head TP | Sequences per node | Tokens per step per node |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Prefill | A | 4 × 4 | 16 | 4 | 16 | 32,768 |
+| Decode | B | 16 × 1 | 16 | 4 | 128 | 768 |
+| Router | B | — | — | — | — | — |
 
-Save this configuration as `pd.json` on both hosts. Replace the example IPs
-with the reachable addresses of the Prefill and Decode hosts. All three
-processes use the same configuration.
+### Deployment and version layout
+
+```
+DeepSeek V4 Flash / Ascend A3 / PD v6
+
+Client --> Router (B) -- HTTP --+--> Prefill (A)  DP4 x TP4
+                               +--> Decode  (B)  DP16 x TP1
+
+Prefill (A) ===== KV via Mooncake / RoCE =====> Decode (B)
+
+/workspace
+|
++-- pypto-serving/          Serving 60a525f
+|   `-- pypto-lib/          Lib 8184e6d  [Serving submodule]
+|
++-- run010-ci-sdk-707d1c35-20261201/
+|   +-- pypto/              PyPTO 707d1c35
+|   |   `-- runtime/        Simpler ec5dd4fc  [PyPTO pin]
+|   +-- pto-isa/             ISA 45435c06  [Simpler pin]
+|   `-- .venv/              PTOAS 0.78, Mooncake, Torch
+|
++-- pd/
+|   +-- components.env      Active Serving, SDK and PTOAS paths
+|   `-- run                 Load config and run dsv4-pd ROLE
+|
+`-- versions/               New checkouts and venvs
+
+Upgrade   Prepare in versions/ -> check -> switch paths -> restart service
+Rollback  Restore previous paths -> restart service
+```
+
+### 1. Start the containers
+
+Save the following as `pd.json` on both hosts and substitute the reachable P
+and D addresses. The model HTTP port is 8000 and the Decode control port is
+18000. The Router listens on 8110. The PD control and Mooncake endpoints
+belong on the RoCE-capable private network.
 
 ```json
 {
@@ -38,77 +74,81 @@ processes use the same configuration.
 }
 ```
 
-Both model nodes serve HTTP on port `8000` and Decode listens for PD control
-on port `18000`. Keep those ports and the Mooncake RPC/RoCE endpoints reachable
-on a trusted network. The Router accepts client traffic on port `8110`.
-
-The published image tag `20261125-ca0ed96-lib9b2cc05-arm64` bundles the matching
-PyPTO, Simpler, PTOAS and Mooncake runtime. Run the Bash setup below on both model hosts. Set the model and
-configuration paths on each host and adjust the host-side Ascend mount paths
-for its driver installation. This AgentX deployment configuration uses a
-1,048,576-token limit for prompt plus output and an 800 GB DDR prefix-cache
-pool per model node. Check available host RAM and `/dev/shm` space for the
-pool and runtime overhead on each host.
+Run the setup on both model hosts with the appropriate paths. The containers
+stay alive while the individual services are stopped or restarted.
 
 ```bash
-PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd@sha256:d0d7f49fb37a0bb2fd763f0728e52920f220fe4d85ccbac1b551a3541c00ca20
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:20261211-60a525f-lib8184e6d-arm64
 PD_CONFIG=/absolute/path/to/pd.json
 PD_MODEL_DIR=/absolute/path/to/dsv4-flash-dspark-w8a8
 docker pull "$PD_IMAGE"
 
 pd_devices=(--device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc)
-for device_index in {0..15}; do
-  pd_devices+=(--device "/dev/davinci$device_index")
+for index in {0..15}; do
+  pd_devices+=(--device "/dev/davinci$index")
 done
 pd_driver_mounts=()
-for driver_mount in /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
+for path in /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
   /usr/local/Ascend/driver/lib64 /usr/local/Ascend/driver/version.info \
   /usr/local/Ascend/driver/tools/hccn_tool /usr/bin/hccn_tool /usr/local/bin/npu-smi; do
-  pd_driver_mounts+=(--mount "type=bind,source=$driver_mount,target=$driver_mount,readonly")
+  pd_driver_mounts+=(--mount "type=bind,source=$path,target=$path,readonly")
 done
 
-start_pd_model() {
-  local pd_role="$1"
-  shift
-  docker run -d --name "dsv4-$pd_role" --network host --ipc host --pid host \
+start_model_container() {
+  local role="$1"
+  docker run -d --init --name "dsv4-$role" --network host --ipc host --pid host \
     --privileged --ulimit memlock=-1:-1 "${pd_devices[@]}" "${pd_driver_mounts[@]}" \
     --mount "type=bind,source=$PD_CONFIG,target=/config/pd.json,readonly" \
-    --mount "type=bind,source=$PD_MODEL_DIR,target=/models/dsv4-flash-0731-dspark-w8a8,readonly" \
-    "$PD_IMAGE" pypto-serving \
-    --model /models/dsv4-flash-0731-dspark-w8a8 --served-model-name dsv4 \
-    --backend npu --platform a2a3 --devices 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 \
-    --ep 16 --lm-head-tp 4 --block-size 32 --max-model-len 1048576 \
-    --long-prefill-token-threshold 8192 --npu-memory-utilization 0.95 \
-    --enable-prefix-caching --prefix-cache-retention-interval 8192 --kv-offload-bytes 800000000000 \
-    --speculative-config '{"method":"dspark","num_speculative_tokens":5}' \
-    --generate-config '{"max_new_tokens":131072,"temperature":0,"seed":1024}' \
-    --async-scheduling --show-startup-logs --pd-config /config/pd.json \
-    --pd-role "$pd_role" --host 0.0.0.0 --port 8000 "$@"
+    --mount "type=bind,source=$PD_MODEL_DIR,target=/models/dsv4-flash-dspark-w8a8,readonly" \
+    --mount "type=volume,source=dsv4-$role-versions,target=/workspace/versions" \
+    --mount "type=volume,source=dsv4-$role-jit,target=/var/cache/pypto" \
+    "$PD_IMAGE"
 }
 ```
 
-Start Prefill on host A.
+Run `start_model_container prefill` on A. Run the following on B.
 
 ```bash
-start_pd_model prefill --dp 4 --tp 4 --max-num-seqs 16 --max-num-batched-tokens 32768 \
-  --ring-heap 1073741824,1073741824,1073741824,4294967296
-```
-
-Start Decode and the Router on host B. The Decode command uses the AgentX
-C32/C64 request limit. For C128, set Decode `--max-num-seqs 256`.
-
-```bash
-start_pd_model decode --dp 16 --tp 1 --max-num-seqs 128 --max-num-batched-tokens 768 \
-  --ring-heap 1073741824,1073741824,1073741824,1073741824
-
-docker run -d --name dsv4-router --network host \
+start_model_container decode
+docker run -d --init --name dsv4-router --network host \
   --mount "type=bind,source=$PD_CONFIG,target=/config/pd.json,readonly" \
-  "$PD_IMAGE" pypto-serving-router --replicas /config/pd.json --host 0.0.0.0 --port 8110
+  --mount "type=volume,source=dsv4-router-versions,target=/workspace/versions" \
+  "$PD_IMAGE"
 ```
 
-On host B, wait for the Router's `/health` to report `"status":"ok"`, then send
-a generation request. Check for generated output and the `data: [DONE]`
-marker. An SSE error event indicates a failed request.
+### 2. Start and restart the services
+
+Start Decode on B, Prefill on A, then the Router on B. Run each line on its
+respective host. The named tmux sessions keep the services running after
+disconnecting from the host.
+
+```bash
+docker exec dsv4-decode tmux new-session -d -s decode '/workspace/pd/run dsv4-pd decode'
+docker exec dsv4-prefill tmux new-session -d -s prefill '/workspace/pd/run dsv4-pd prefill'
+docker exec dsv4-router tmux new-session -d -s router '/workspace/pd/run dsv4-pd router'
+```
+
+The model launchers use a 1,048,576-token context, HBM utilization of 0.95,
+and an 800 GB DDR pool per model node. Make sure RAM and shared memory can
+cover the configured pool plus runtime overhead. Export values for
+`PD_DDR_BYTES`, `PD_MAX_MODEL_LEN`, and `PD_MEMORY_UTILIZATION` in
+`/workspace/pd/components.env` when needed. For a 256-sequence Decode limit,
+export `PD_DECODE_SEQS_PER_DP=16` in that file. This release's CLI limits are
+per DP partition.
+
+For example, show the Prefill logs with
+`docker exec dsv4-prefill tmux capture-pane -p -S -100 -t prefill`.
+After draining traffic, stop the Router, Prefill, and Decode in order using
+the commands below and wait for each session to exit. Re-run its start command
+to restart a service in the same container.
+
+```bash
+docker exec dsv4-router tmux send-keys -t router C-c
+docker exec dsv4-prefill tmux send-keys -t prefill C-c
+docker exec dsv4-decode tmux send-keys -t decode C-c
+```
+
+After startup, verify readiness and try a request via the Router on B.
 
 ```bash
 curl --noproxy '*' -fsS http://127.0.0.1:8110/health
@@ -117,8 +157,103 @@ curl --noproxy '*' -fsSN http://127.0.0.1:8110/v1/chat/completions \
   -d '{"model":"dsv4","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32,"stream":true}'
 ```
 
-See the [PD guide](https://github.com/sjduan/pypto-serving/blob/ca0ed96cf82541a0aa36ef397fa09e212071ec5e/docs/user-guide/pd-disaggregation.md) for source installs,
-network configuration and additional deployment options.
+### 3. Upgrade the components inside the container
+
+The baked Serving tree is at `/workspace/pypto-serving` with Lib in
+`pypto-lib/`. The version record is `/workspace/pd/versions.json`. Use
+`/workspace/versions` for new checkouts and environments. Run the following
+commands in a shell inside the relevant container.
+
+```bash
+mkdir -p /workspace/versions
+cp /workspace/pd/components.env /workspace/versions/components.next.env
+```
+
+#### Serving and its Lib submodule
+
+Clone the desired Serving ref and initialize the Lib commit recorded by that
+ref. The command below uses the release branch as an example.
+
+```bash
+next_serving=/workspace/versions/serving-next
+git clone --branch dsv4-a3-ready https://github.com/sjduan/pypto-serving.git "$next_serving"
+git -C "$next_serving" submodule update --init pypto-lib
+```
+
+To try a different Lib revision with that Serving checkout, fetch the
+compatible ref from the Lib remote. `LIB_REF` is the Lib branch, tag, or full
+commit to qualify.
+
+```bash
+git -C "$next_serving/pypto-lib" fetch origin "$LIB_REF"
+git -C "$next_serving/pypto-lib" checkout --detach FETCH_HEAD
+```
+
+Set `SERVING_CHECKOUT=/workspace/versions/serving-next` in
+`components.next.env`. The launcher resolves Lib within that checkout.
+
+#### PyPTO, Simpler, and PTO-ISA
+
+For PyPTO, check out the desired `PYPTO_REF` and initialize its Simpler
+submodule. For a Simpler change, choose a PyPTO ref that pins the desired
+Simpler commit. The Simpler A2/A3 build takes PTO-ISA from its `pto_isa.pin`.
+
+```bash
+next_sdk=/workspace/versions/sdk-next
+mkdir -p "$next_sdk"
+git clone https://github.com/hw-native-sys/pypto.git "$next_sdk/pypto"
+git -C "$next_sdk/pypto" checkout --detach "$PYPTO_REF"
+git -C "$next_sdk/pypto" submodule update --init --recursive runtime
+```
+
+Build and install the PyPTO and `build_package_a2a3` Simpler packages in a
+new Python 3.11 environment using the [SDK installation guide](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/get-started/installation.md).
+Include Serving's runtime dependencies and the matching native `_task_interface`
+in that environment. Set `PYPTO_CHECKOUT`, `SIMPLER_CHECKOUT`,
+`PTO_ISA_CHECKOUT`, and `RUNTIME_VENV` in `components.next.env` to the
+checkouts and installed environment produced by the build. To keep the
+current compiler, set `PTOAS_VENV` to its existing directory.
+
+#### PTOAS
+
+Use a compatible ARM64 Python 3.11 wheel in its own environment. Set
+`PTOAS_VENV=/workspace/versions/ptoas-next` in `components.next.env`.
+
+```bash
+next_ptoas=/workspace/versions/ptoas-next
+/workspace/pd/run python -m venv --without-pip "$next_ptoas"
+/workspace/pd/run python -m pip --python "$next_ptoas" install /path/to/ptoas-aarch64.whl
+```
+
+#### Activate or roll back
+
+Use the candidate file to check the selected tools and import paths. The
+active service keeps its original settings until its next start.
+
+```bash
+export PD_COMPONENTS_FILE=/workspace/versions/components.next.env
+/workspace/pd/run pypto-serving --help
+/workspace/pd/run python -c 'import pypto, _task_interface, ptoas; print(pypto.__file__, _task_interface.__file__, ptoas.__file__)'
+/workspace/pd/run ptoas --version
+unset PD_COMPONENTS_FILE
+```
+
+Drain and stop the affected services, then apply the candidate on their
+containers. Use the same service start commands and verify readiness and a
+generation request. Run Router, Prefill, and Decode with the same PD protocol.
+
+```bash
+cp /workspace/pd/components.env /workspace/versions/components.previous.env
+cp /workspace/versions/components.next.env /workspace/pd/components.env
+```
+
+For rollback, stop the affected services, restore `components.previous.env`
+to `/workspace/pd/components.env`, and restart them. The configuration and
+component changes survive service and container restarts. Before replacing
+a container, retain its configuration in the versions volume. The JIT
+volume retains compiled kernels.
+
+[PD deployment guide](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/user-guide/pd-disaggregation.md)
 
 ## Layout
 
