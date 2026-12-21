@@ -17,8 +17,17 @@ The external documentation lives under [`docs/`](docs/index.md). Start with:
 
 ## Heterogeneous Prefill/Decode Deployment
 
-This DeepSeek V4 Flash DSpark K5 image runs on two ARM64 Ascend A3 hosts with
-16 NPUs each. Use the same prepacked W8A8 checkpoint and PD configuration on
+[Native HCCS](#native-hccs) · [Mooncake / RoCE](#mooncake-roce)
+
+Choose a single backend and image tag for all three roles. Both use the same service commands.
+
+| Network | Image tag | Default DDR per node |
+| --- | --- | --- |
+| Fabric V2 / HCCS | `20261221-hccs-fb8a9b75-arm64` | OFF |
+| Mooncake / RoCE | `20261211-60a525f-lib8184e6d-arm64` | 800 GB |
+
+Both DeepSeek V4 Flash DSpark K5 images run on two ARM64 Ascend A3 hosts with
+16 NPUs each. Use the same W8A8 checkpoint and PD configuration on
 both hosts. The image bundles Serving, Lib, PyPTO, Simpler, PTOAS, Mooncake,
 CANN, and common tools including Git, Vim, and tmux.
 
@@ -27,6 +36,124 @@ CANN, and common tools including Git, Vim, and tmux.
 | Prefill | A | 4 × 4 | 16 | 4 | 16 | 32,768 |
 | Decode | B | 16 × 1 | 16 | 4 | 128 | 768 |
 | Router | B | — | — | — | — | — |
+
+<a name="native-hccs"></a>
+
+## Native HCCS deployment
+
+Use two ARM64 Ascend A3 hosts in the same SuperPoD with 16 NPUs each, a Fabric V2 capable driver, Linux with pidfd support and the same DeepSeek V4 Flash DSpark K5 W8A8 checkpoint. Prefill maps the Decode HBM through Simpler Fabric V2 and issues asynchronous ACL D2D writes. The explicit `hccs` provider has no Mooncake fallback. Model weights, host drivers, private keys and benchmark data are excluded.
+
+```text
+Client --> Router (B, 8110) --> Prefill (A, 8000)  DP4 x TP4   EP16
+                           +-> Decode  (B, 8000)  DP16 x TP1  EP16
+Prefill <====== mutual TLS control, TCP 18000 ======> Decode
+Prefill ======== KV over Fabric V2 / HCCS ==========> Decode
+
+/workspace
+  pypto-serving/                   Serving fb8a9b75
+    pypto-lib/                     Lib c13c8208 + DSpark patch
+  sdk/pypto/runtime/               PyPTO d78d9fed + Simpler 10d60254
+  sdk/pto-isa/                     PTO-ISA 0beeffdd
+  sdk/.venv/                       Python 3.12.13 + PTOAS 0.80
+  pd/                              run, bin/, components.env, versions.json
+  versions/                        optional component overrides
+```
+
+
+The image includes compiled PyPTO and Simpler, CANN 9.1.0, Git, Vim, curl, top, tmux and OpenSSL. It uses the five-file Lib compatibility patch tested with [Serving #491](https://github.com/hw-native-sys/pypto-serving/pull/491). The patch in `/workspace/pd/compat/dspark.patch` is already applied to the bundled Lib. The JIT cache is enabled by default. The first model start still compiles kernels and loads weights.
+
+### 1. Generate one configuration and one pair of node credentials
+
+Run once on a trusted ARM64 host. Replace both sample IPv4 addresses with the reachable addresses of your P and D nodes. Use a fresh empty directory. The tool generates a private CA, issues separate node certificates valid for 365 days and removes the CA signing key.
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:20261221-hccs-fb8a9b75-arm64
+docker pull "$PD_IMAGE"
+mkdir -m 700 "$PWD/pd-bootstrap"
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD/pd-bootstrap:/out" "$PD_IMAGE" pd-init 192.0.2.10 192.0.2.20 /out
+```
+
+Securely copy the same `pd.json` into `$HOME/dsv4-hccs/` on each host. Copy only `prefill/` into that directory on A and only `decode/` on B. Each role directory must contain `ca.pem`, `cert.pem` and a private `key.pem` readable only by the deployment user. Router mounts only the JSON. With your own dedicated CA, issue TLS 1.3 client and server certificates with SANs matching the configured addresses. Allow the control port in both directions and restrict HTTP to a trusted network.
+
+### 2. Create long-lived containers
+
+Run this block on each model host. Set the checkpoint path and use `role=prefill` on A and `role=decode` on B. The private shared memory limit is 1 TiB as in the dual-host test. Memory is allocated on demand. Creating the container leaves the model stopped.
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:20261221-hccs-fb8a9b75-arm64
+PD_DIR="$HOME/dsv4-hccs"
+PD_MODEL_DIR=/absolute/path/to/DeepSeek-V4-Flash-0731-native-w8a8
+role=prefill  # A: prefill, B: decode
+docker pull "$PD_IMAGE"
+devices=(--device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc)
+for i in {0..15}; do devices+=(--device "/dev/davinci$i"); done
+mounts=()
+for path in /usr/local/Ascend/driver/lib64 /usr/local/Ascend/driver/version.info \
+  /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
+  /usr/local/Ascend/driver/tools/hccn_tool /usr/local/bin/npu-smi; do
+  [[ ! -e "$path" ]] || mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
+done
+docker run -d --init --network host --ipc private --shm-size 1t --name "dsv4-$role" \
+  --cap-add IPC_LOCK --cap-add SYS_NICE --ulimit memlock=-1:-1 \
+  "${devices[@]}" "${mounts[@]}" \
+  --mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly" \
+  --mount "type=bind,src=$PD_DIR/$role,dst=/config/tls,readonly" \
+  --mount "type=bind,src=$PD_MODEL_DIR,dst=/models/dsv4-flash-dspark-w8a8,readonly" \
+  -v "hccs-$role-jit:/var/cache/pypto" -v "hccs-$role-versions:/workspace/versions" \
+  "$PD_IMAGE"
+```
+
+Create the Router container in the same shell on B.
+
+```bash
+docker run -d --init --network host --name dsv4-router \
+  --mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly" \
+  -v hccs-router-versions:/workspace/versions "$PD_IMAGE"
+```
+
+### 3. Start the services and verify the link
+
+Run each command on the indicated host. Start D and P, then start Router to trigger the link probe. Uvicorn startup alone does not establish link readiness.
+
+```bash
+# B
+docker exec dsv4-decode tmux new-session -d -s decode '/workspace/pd/run dsv4-pd decode'
+# A
+docker exec dsv4-prefill tmux new-session -d -s prefill '/workspace/pd/run dsv4-pd prefill'
+# B
+docker exec dsv4-router tmux new-session -d -s router '/workspace/pd/run dsv4-pd router'
+docker exec dsv4-router tmux capture-pane -p -S -100 -t router
+curl --noproxy '*' -fsS http://127.0.0.1:8110/health
+curl --noproxy '*' -fsSN http://127.0.0.1:8110/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv4","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":128,"stream":true}'
+```
+
+Wait for both endpoints to become ready, a verified Router pair and a complete streamed response. The endpoint `/internal/pd/descriptor` can return 503 during setup. If it persists, check the SuperPoD, certificate SANs, TCP 18000 in both directions and driver versions. Inspect P logs with `docker exec dsv4-prefill tmux capture-pane -p -S -100 -t prefill`. Replace both occurrences of `prefill` with `decode` for D.
+
+Defaults match the C64 run with DDR OFF. Both nodes use a 1,048,576-token context, 131,072 output limit, K5, prefix caching and async scheduling. P uses 32,768 tokens per step, 8,192 per group, 16 sequences, 0.90 HBM utilization and a 131,072-entry dependency pool. D uses 768 tokens per step, 128 sequences and 0.95 HBM utilization.
+
+For 50 GB of DDR per node, add `export PD_DDR_BYTES=50000000000` to `/workspace/pd/components.env` in both model containers before service startup. Check available host memory first. For prepacked weights, set `PYPTO_DSPARK_PREPACKED_WEIGHTS` to the role-specific file inside the container, TP4 for P and TP1 for D. Run `/workspace/pd/run pypto-prepack-deepseek-dspark --help` to inspect the packing options.
+
+### 4. Stop and restart
+
+Stop new traffic and drain outstanding requests. Stop Router, Prefill and Decode in order, waiting for each session to exit before proceeding. P must confirm that it unmapped D. If that confirmation is missing, check both logs. The Mooncake 600-second fallback does not apply. Containers remain running. Repeat step 3 to restart the services.
+
+```bash
+# B
+docker exec dsv4-router tmux send-keys -t router C-c
+# A
+docker exec dsv4-prefill tmux send-keys -t prefill C-c
+# B
+docker exec dsv4-decode tmux send-keys -t decode C-c
+```
+
+Stage any upgrades in `/workspace/versions`, then copy and adjust `/workspace/pd/components.env`. Use ARM64 Python 3.12 extensions. Lib lives under `SERVING_CHECKOUT/pypto-lib`. Match PyPTO to a Simpler pin that supports cross-host Fabric exports. Run `/workspace/pd/run cat /workspace/pd/versions.json` for the shipped versions. Keep all three PD protocol versions aligned.
+
+<a name="mooncake-roce"></a>
+
+## Mooncake / RoCE deployment
 
 ### Deployment and version layout
 

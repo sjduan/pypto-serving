@@ -19,13 +19,140 @@ PyPTO Serving 是一个轻量级本地推理框架，可在昇腾 NPU 上通过 
 
 ## 异构 Prefill/Decode 部署
 
-此 DeepSeek V4 Flash DSpark K5 镜像适用于两台 ARM64 昇腾 A3 主机，每台配有 16 张 NPU。两台主机使用相同的预打包 W8A8 权重和 PD 配置。镜像内置 Serving、Lib、PyPTO、Simpler、PTOAS、Mooncake、CANN，以及 Git、Vim、tmux 等常用工具。
+[原生 HCCS](#native-hccs) · [Mooncake / RoCE](#mooncake-roce)
+
+三端使用同一后端和镜像标签。两种镜像的服务启动命令相同。
+
+| 节点间网络 | 镜像标签 | 每端默认 DDR |
+| --- | --- | --- |
+| Fabric V2 / HCCS | `20261221-hccs-fb8a9b75-arm64` | OFF |
+| Mooncake / RoCE | `20261211-60a525f-lib8184e6d-arm64` | 800 GB |
+
+两种镜像均用于两台 ARM64 昇腾 A3 主机，每台 16 张 NPU。两端使用相同的 DeepSeek V4 Flash DSpark K5 W8A8 模型和 PD 配置。
 
 | 角色 | 主机 | Attention DP × TP | MoE EP | LM-head TP | 每节点序列数 | 每节点每步 token 数 |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | Prefill | A | 4 × 4 | 16 | 4 | 16 | 32,768 |
 | Decode | B | 16 × 1 | 16 | 4 | 128 | 768 |
 | Router | B | — | — | — | — | — |
+
+<a name="native-hccs"></a>
+
+## 原生 HCCS 部署
+
+这套镜像用于同一 SuperPoD 内的两台 ARM64 昇腾 A3 主机，每台 16 张卡，运行 DeepSeek V4 Flash DSpark K5。P 通过 Simpler Fabric V2 映射 D 的 HBM，以 ACL 异步 D2D 写入 KV。配置中显式选择 `hccs`，不会自动切到 Mooncake。两端需要支持 Fabric V2 的驱动、支持 pidfd 的 Linux 和同一份 W8A8 模型。镜像不含模型权重、宿主机驱动、私钥或压测数据。
+
+```text
+Client --> Router (B, 8110) --> Prefill (A, 8000)  DP4 x TP4   EP16
+                           +-> Decode  (B, 8000)  DP16 x TP1  EP16
+Prefill <====== mutual TLS control, TCP 18000 ======> Decode
+Prefill ======== KV over Fabric V2 / HCCS ==========> Decode
+
+/workspace
+  pypto-serving/                   Serving fb8a9b75
+    pypto-lib/                     Lib c13c8208 + DSpark patch
+  sdk/pypto/runtime/               PyPTO d78d9fed + Simpler 10d60254
+  sdk/pto-isa/                     PTO-ISA 0beeffdd
+  sdk/.venv/                       Python 3.12.13 + PTOAS 0.80
+  pd/                              run, bin/, components.env, versions.json
+  versions/                        optional component overrides
+```
+
+
+镜像内已编译 PyPTO 和 Simpler，包含 CANN 9.1.0、Git、Vim、curl、top、tmux 和 OpenSSL。使用 [Serving #491](https://github.com/hw-native-sys/pypto-serving/pull/491) 实测的五文件 Lib 兼容补丁，已应用在内置 Lib，原补丁见 `/workspace/pd/compat/dspark.patch`。不要重复应用。默认开启 JIT 缓存，模型首次启动仍需要编译算子和加载权重。
+
+### 1. 生成一套双机配置和证书
+
+在一台可信的 ARM64 主机上执行一次。把示例地址替换成两机互通的 IPv4 地址。使用新的空目录。工具生成一个临时专用 CA，为两个角色分别签发有效期 365 天的证书，然后删除 CA 私钥。
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:20261221-hccs-fb8a9b75-arm64
+docker pull "$PD_IMAGE"
+mkdir -m 700 "$PWD/pd-bootstrap"
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$PWD/pd-bootstrap:/out" "$PD_IMAGE" pd-init 192.0.2.10 192.0.2.20 /out
+```
+
+通过安全通道把相同的 `pd.json` 放到两机的 `$HOME/dsv4-hccs/`。只将 `prefill/` 复制到 A 的该目录，只将 `decode/` 复制到 B 的该目录。每个角色目录应包含 `ca.pem`、`cert.pem` 和仅部署用户可读的 `key.pem`。Router 只挂载 JSON。也可使用自己的专用 CA，证书需支持 TLS 1.3 双向认证，SAN 必须匹配配置地址。保持控制端口双向连通，HTTP 接口只开放给可信网络。
+
+### 2. 创建常驻容器
+
+两机都执行下方命令。设置实际权重目录，A 使用 `role=prefill`，B 改为 `role=decode`。示例与双机测试一样使用独立的 1 TiB 共享内存上限，按实际使用分配。创建容器不会拉起模型。
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:20261221-hccs-fb8a9b75-arm64
+PD_DIR="$HOME/dsv4-hccs"
+PD_MODEL_DIR=/absolute/path/to/DeepSeek-V4-Flash-0731-native-w8a8
+role=prefill  # A: prefill, B: decode
+docker pull "$PD_IMAGE"
+devices=(--device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc)
+for i in {0..15}; do devices+=(--device "/dev/davinci$i"); done
+mounts=()
+for path in /usr/local/Ascend/driver/lib64 /usr/local/Ascend/driver/version.info \
+  /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
+  /usr/local/Ascend/driver/tools/hccn_tool /usr/local/bin/npu-smi; do
+  [[ ! -e "$path" ]] || mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
+done
+docker run -d --init --network host --ipc private --shm-size 1t --name "dsv4-$role" \
+  --cap-add IPC_LOCK --cap-add SYS_NICE --ulimit memlock=-1:-1 \
+  "${devices[@]}" "${mounts[@]}" \
+  --mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly" \
+  --mount "type=bind,src=$PD_DIR/$role,dst=/config/tls,readonly" \
+  --mount "type=bind,src=$PD_MODEL_DIR,dst=/models/dsv4-flash-dspark-w8a8,readonly" \
+  -v "hccs-$role-jit:/var/cache/pypto" -v "hccs-$role-versions:/workspace/versions" \
+  "$PD_IMAGE"
+```
+
+在 B 的同一终端再创建 Router 容器。
+
+```bash
+docker run -d --init --network host --name dsv4-router \
+  --mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly" \
+  -v hccs-router-versions:/workspace/versions "$PD_IMAGE"
+```
+
+### 3. 启动服务和验链
+
+在相应主机上分别执行。先启动 D 和 P，再启动 Router 触发两端验链。只看到 Uvicorn 启动不代表已建链。
+
+```bash
+# B
+docker exec dsv4-decode tmux new-session -d -s decode '/workspace/pd/run dsv4-pd decode'
+# A
+docker exec dsv4-prefill tmux new-session -d -s prefill '/workspace/pd/run dsv4-pd prefill'
+# B
+docker exec dsv4-router tmux new-session -d -s router '/workspace/pd/run dsv4-pd router'
+docker exec dsv4-router tmux capture-pane -p -S -100 -t router
+curl --noproxy '*' -fsS http://127.0.0.1:8110/health
+curl --noproxy '*' -fsSN http://127.0.0.1:8110/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv4","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":128,"stream":true}'
+```
+
+等两端都就绪、Router 通过配对检查并收到完整流式响应。初始化期间 `/internal/pd/descriptor` 可能返回 503。若持续失败，检查 SuperPoD、证书 SAN、两端 TCP 18000 和驱动版本。可在对应机器用 `docker exec dsv4-prefill tmux capture-pane -p -S -100 -t prefill` 查看 P 日志，D 端将两处 `prefill` 换成 `decode`。
+
+默认配置对应这次 DDR OFF 的 C64 测试。两端上下文 1,048,576，输出上限 131,072，K5，开启前缀缓存和异步调度。P 每步 32,768 tokens，每组 8,192，最多 16 条，HBM 利用率 0.90，依赖池 131,072。D 每步 768 tokens，最多 128 条，HBM 利用率 0.95。
+
+如需 DDR，启动前在两个模型容器的 `/workspace/pd/components.env` 分别加入 `export PD_DDR_BYTES=50000000000`，即每端 50 GB，并确认主机内存充足。已有预打包权重时，用 `PYPTO_DSPARK_PREPACKED_WEIGHTS` 指向角色对应的容器内文件，P 用 TP4，D 用 TP1。可用 `/workspace/pd/run pypto-prepack-deepseek-dspark --help` 查看生成参数。
+
+### 4. 关停和重启
+
+先停新请求并等在途请求排空，再按 Router → Prefill → Decode 逐个停止。每步等对应会话退出后再继续。P 需要先确认解除对 D 的映射，解除未确认时请检查两端日志，不能依赖 Mooncake 的 600 秒回收。容器保持运行，重新执行第 3 步即可重启服务。
+
+```bash
+# B
+docker exec dsv4-router tmux send-keys -t router C-c
+# A
+docker exec dsv4-prefill tmux send-keys -t prefill C-c
+# B
+docker exec dsv4-decode tmux send-keys -t decode C-c
+```
+
+切换组件时，先在 `/workspace/versions` 准备新版本，再复制并修改 `/workspace/pd/components.env`。HCCS 使用 Python 3.12 的 ARM64 扩展。Lib 跟随 `SERVING_CHECKOUT/pypto-lib`，PyPTO 和 Simpler 需要匹配并支持跨机 Fabric 导出。用 `/workspace/pd/run cat /workspace/pd/versions.json` 查看出厂版本。三端应使用同版 PD 协议。
+
+<a name="mooncake-roce"></a>
+
+## Mooncake / RoCE 部署
 
 ### 部署拓扑与组件版本
 
