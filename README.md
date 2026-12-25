@@ -1,34 +1,186 @@
-# pypto-serving
+# PyPTO Serving · 昇腾 A3 双机 PD 镜像
 
-**简体中文** · [English](https://github.com/sjduan/pypto-serving/blob/main/README.en.md)
-
-PyPTO Serving 是一个轻量级本地推理框架，可在昇腾 NPU 上通过 PyPTO 算子运行 Qwen3-14B 和 DeepSeek V4 的生成任务。项目提供可安装的 Python 包、模型执行器和命令行入口。
-
-## 文档
-
-完整文档位于 [`docs/`](docs/index.md)。常用入口如下。
-
-- [安装](docs/get-started/installation.md)
-- [快速开始](docs/get-started/quickstart.md)
-- [在线服务](docs/user-guide/online-serving.md)
-- [异构 Prefill/Decode 部署](#heterogeneous-prefilldecode-deployment)
-- [命令行参考](docs/cli-reference/pypto-serving.md)
-- [模型](docs/models/index.md)
+**简体中文** · [English](https://github.com/sjduan/pypto-serving/blob/main/README.en.md) · [GitHub 镜像仓](https://github.com/sjduan/pypto-serving/pkgs/container/pypto-serving-pd) · [项目文档](https://github.com/hw-native-sys/pypto-serving/tree/main/docs)
 
 <a name="heterogeneous-prefilldecode-deployment"></a>
 
-## 异构 Prefill/Decode 部署
+## 选择镜像
 
-[原生 HCCS](#native-hccs) · [Mooncake / RoCE](#mooncake-roce)
+以下三个版本都用于两台 Linux ARM64 昇腾 A3 主机，每台 16 张 NPU。下文用 A 表示 Prefill 主机，B 表示 Decode 主机。请在两端使用同一个标签和同一套模型权重。
 
-三端使用同一后端和镜像标签。两种镜像的服务启动命令相同。
+| 模型 | 镜像标签 | 部署方式 | 本指南每端 DDR | Router |
+| --- | --- | --- | ---: | --- |
+| **DeepSeek V4.1 Flash** | `v41-a3-20261225-bf9dfa14` | [原生 HCCS（默认）](#v41-hccs) · [Mooncake / RoCE](#v41-mooncake) | 800 GB | A · 19460 |
+| DeepSeek V4 Flash | `20261221-hccs-fb8a9b75-arm64` | [原生 HCCS](#native-hccs) | 关闭 | B · 8110 |
+| DeepSeek V4 Flash | `20261211-60a525f-lib8184e6d-arm64` | [Mooncake / RoCE](#mooncake-roce) | 800 GB | B · 8110 |
 
-| 节点间网络 | 镜像标签 | 每端默认 DDR |
-| --- | --- | --- |
-| Fabric V2 / HCCS | `20261221-hccs-fb8a9b75-arm64` | OFF |
-| Mooncake / RoCE | `20261211-60a525f-lib8184e6d-arm64` | 800 GB |
+**V4.1 的两种网络使用同一镜像。** 使用 `pd-init` 生成配置，用 `dsv41-pd` 启动服务，请求模型名为 `dsv41`。后两版 V4 使用 `dsv4-pd` 和 `dsv4`，部署步骤见下方各自章节。
 
-两种镜像均用于两台 ARM64 昇腾 A3 主机，每台 16 张 NPU。两端使用相同的 DeepSeek V4 Flash DSpark K5 W8A8 模型和 PD 配置。
+## DeepSeek V4.1 Flash · A3 双机部署
+
+| 角色 | 主机 | 并行配置 | 每节点最大序列数 | HTTP | 控制端口 |
+| --- | --- | --- | ---: | ---: | ---: |
+| Prefill | A | DP4 × TP4，EP16 | 32 | 19461 | 29461（HCCS） |
+| Decode | B | DP16 × TP1，EP16，K5，FusedMoE | 64 | 19462 | 29462 |
+| Router | A，复用 Prefill 容器 | 容量 256，最多 32 条在途 Prefill | — | 19460 | — |
+
+- 两端使用 `DeepSeek-V4.1-Flash-1017-w8a8`，上下文 1,048,576 tokens，开启 Prefix Cache、Bounded Replay、异步调度和 device Engram。P 每组每轮最多 8,192 tokens，全节点 32,768，单请求阈值 8,192，HBM 利用率 0.97。
+- 本指南的 HCCS 和 Mooncake 部署均显式设置 `PD_DDR_BYTES=800000000000`，即 **P、D 各 800 GB**。省略该变量时，已发布镜像会使用内置值 512 GB。每端 DDR 与 Engram 共享区（约 189 GiB）合计约 934 GiB，还需为权重转换和运行时留足内存。下例使用独立的 1 TiB 共享内存上限，按需分配。要关闭 DDR，将两端容器命令中的 `PD_DDR_BYTES` 改为 `0`。
+- 镜像内含 Serving [`bf9dfa14`](https://github.com/sjduan/pypto-serving/commit/bf9dfa1418acb3c509b1c674f0d63a7c07e26d25)、Lib `5c979fab`、PyPTO `6f78f874`、Simpler `10d60254`、PTOAS 0.80、CANN 9.1.0 和 Mooncake。宿主机提供驱动和权重。仅向可信网络开放服务及控制端口。
+- **验证范围**　已检查两套后端配置、模块加载、HCCS 双向 TLS、P/D 图预编译与缓存重载、Router 启停。此镜像尚未完成双机带权重推理验证。请在目标集群按第 4 步验证实际交接和输出。
+
+### 1. 拉取镜像
+
+两台主机分别在 Bash 中执行。使用任务队列的集群，按本机规则申请设备，将第 3 步起的设备操作放在获配的任务内，直到服务退出再归还设备。
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:v41-a3-20261225-bf9dfa14
+docker pull "$PD_IMAGE"
+docker run --rm --network none "$PD_IMAGE" cat /workspace/pd/versions.json
+```
+
+发布摘要为 `sha256:11730b8b85e66da13ffed709a408fbf8641cb83a5c4ec6ea8eafe922125965cd`。本页的 GHCR 地址可直接使用，无需另打镜像内说明所用的本地标签。
+
+### 2. 选择一种传输后端
+
+在一台可信主机上执行一次。把两个示例地址换成两端互通的实际 IPv4 地址。保留第 1 步设置的 `PD_IMAGE`。每次部署使用新的空目录。
+
+```bash
+P_IP=192.0.2.10
+D_IP=192.0.2.20
+BOOT=$(mktemp -d "$HOME/dsv41-bootstrap.XXXXXX")
+echo "$BOOT"
+```
+
+<a name="v41-hccs"></a>
+
+#### 方案 A · 原生 HCCS（默认）
+
+两端须在同一 SuperPoD 内，驱动支持 Fabric V2，Linux 支持 pidfd。P 映射 D 的 HBM，通过 HCCS 直接写入 KV。确保两端的 29461、29462 控制链路可达。`pd-init` 默认使用 `--provider hccs`，启动器设置 `HCCL_INTER_HCCS_DISABLE=FALSE`。
+
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$BOOT:/out" "$PD_IMAGE" pd-init "$P_IP" "$D_IP" /out
+```
+
+将同一份 `$BOOT/pd.json` 分发到两机的 `$HOME/dsv41-hccs/`。通过安全通道，**只给 A 复制 `$BOOT/prefill/`，只给 B 复制 `$BOOT/decode/`**，保留子目录名。每个目录含 `ca.pem`、`cert.pem`、`key.pem`，私钥权限保持 600。两机必须共用这次签发的 CA，证书 SAN 与配置 IP 一致。第 3 步用 `backend=hccs`。
+
+<a name="v41-mooncake"></a>
+
+#### 方案 B · Mooncake / RoCE
+
+确认两端 NPU 的 RoCE 网卡、设备 IP 和路由可达，并允许 Mooncake 动态端口和 D 的控制端口 29462。镜像已包含 Mooncake。入口设置 `HCCL_INTRA_ROCE_ENABLE=1`，Host 和 NPU 的 HCCL 端口范围默认均为 `auto`。
+
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$BOOT:/out" "$PD_IMAGE" pd-init "$P_IP" "$D_IP" /out --provider mooncake
+```
+
+只将同一份 `$BOOT/pd.json` 分发到两机的 `$HOME/dsv41-mooncake/`，无需挂载 HCCS 证书。第 3 步用 `backend=mooncake`。
+
+**切换后端**　先按第 5 步完整停服，再从第 2 步用新目录生成并分发另一套配置，按第 3 步创建对应容器。实际数据通道由 `pd.json` 的 `pd.provider` 决定。只改环境变量或容器名不会切换后端。
+
+### 3. 创建容器并检查配置
+
+两台主机分别执行。把 `backend` 设为第 2 步所选值，A 设 `role=prefill`，B 设 `role=decode`。按实际路径修改 `MODEL`。示例使用设备 0–15，执行前确认已获配这些设备。按宿主机环境补齐驱动挂载。
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:v41-a3-20261225-bf9dfa14
+backend=hccs
+role=prefill
+PD_DIR="$HOME/dsv41-$backend"
+MODEL=/mnt/data/models/DeepSeek-V4.1-Flash-1017-w8a8
+node="dsv41-$backend-$role"
+
+(
+  set -eu
+  test -r "$MODEL/config.json"
+  test -s "$PD_DIR/pd.json"
+  devices=(--device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc)
+  for i in {0..15}; do devices+=(--device "/dev/davinci$i"); done
+  mounts=(--mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly")
+  for path in /usr/local/Ascend/driver/lib64 /usr/local/Ascend/driver/version.info \
+    /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
+    /usr/local/Ascend/driver/tools/hccn_tool /usr/local/bin/npu-smi; do
+    [[ ! -e "$path" ]] || mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
+  done
+  if [[ "$backend" == hccs ]]; then
+    for f in ca.pem cert.pem key.pem; do test -r "$PD_DIR/$role/$f"; done
+    mounts+=(--mount "type=bind,src=$PD_DIR/$role,dst=/config/tls,readonly")
+  fi
+  docker run -d --init --name "$node" --network host --ipc private --shm-size 1t \
+    --cap-add IPC_LOCK --cap-add SYS_NICE --ulimit memlock=-1:-1 \
+    "${devices[@]}" "${mounts[@]}" \
+    --mount "type=bind,src=$MODEL,dst=/models/DeepSeek-V4.1-Flash-1017-w8a8,readonly" \
+    -v "$node-jit:/var/cache/pypto" -v "$node-state:/root/.local/state" \
+    -e PD_DDR_BYTES=800000000000 "$PD_IMAGE"
+  docker exec -e PD_CHECK_ONLY=1 "$node" /workspace/pd/run dsv41-pd "$role"
+)
+```
+
+两端均应输出 `HOST_CONFIG_OK`。按本指南的 HCCS 配置，A 应显示 `hccs prefill 4 4 32 800000000000`，B 应显示 `hccs decode 16 1 64 800000000000`。RoCE 模式的后端应为 `mooncake`。该命令只检查配置和依赖。此时容器常驻，模型尚未启动。
+
+### 4. 启动服务并验证 P → D
+
+沿用第 3 步的 Bash 变量，重新登录后需重设 `backend` 和 `role`。首次启动需编译算子并加载权重。服务在容器内的独立 tmux 会话中运行，默认 `ASCEND_GLOBAL_LOG_LEVEL=3`。
+
+**先在 B 启动 Decode。**
+
+```bash
+docker exec "dsv41-$backend-decode" tmux new-session -d -s decode \
+  '/workspace/pd/run dsv41-pd decode >> /workspace/decode.log 2>&1'
+```
+
+**再在 A 启动 Prefill 和 Router。**
+
+```bash
+docker exec "dsv41-$backend-prefill" tmux new-session -d -s prefill \
+  '/workspace/pd/run dsv41-pd prefill >> /workspace/prefill.log 2>&1'
+docker exec "dsv41-$backend-prefill" tmux new-session -d -s router \
+  '/workspace/pd/run dsv41-pd router >> /workspace/router.log 2>&1'
+```
+
+在各自主机查看模型日志。
+
+```bash
+docker exec "dsv41-$backend-$role" tail -n 60 "/workspace/$role.log"
+```
+
+在 A 检查 Router。初始化期间可能返回 HTTP 503 和 `no_replicas`。等到 `status=ok`、`replicas_ready=2`、`compatible_pairs=1` 后再发送请求。
+
+```bash
+docker exec "dsv41-$backend-prefill" tail -n 30 /workspace/router.log
+curl --noproxy '*' -sS http://127.0.0.1:19460/health
+```
+
+在 A 通过 Router 验证流式输出。默认开启 thinking，示例显式使用高推理强度、温度 0，允许正常 EOS。
+
+```bash
+curl --noproxy '*' -fsSN http://127.0.0.1:19460/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv41","temperature":0,"reasoning_effort":"high","messages":[{"role":"user","content":"What is 7 plus 2?"}],"max_tokens":256,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+检查思考内容、答案 9、正常结束原因、`usage` 和最后的 `[DONE]`。若健康检查通过但首条请求失败，HCCS 路径先检查两边证书、控制端口及 Fabric 映射，Mooncake 路径先检查 RoCE 网卡与端口。
+
+### 5. 关停和重启
+
+停止接收新请求，等在途请求排空，确认无活动传输、源页引用和 D 端预留。按 Router → P → D 的顺序**逐条**执行。每次查看对应的 `/workspace/<角色>.log`，确认会话退出再继续。停 D 前须确认 P 已解除对 D 的映射。若出现资源回收超时，先核对进程及设备占用。
+
+```bash
+# A
+docker exec "dsv41-$backend-prefill" tmux send-keys -t router C-c
+# A
+docker exec "dsv41-$backend-prefill" tmux send-keys -t prefill C-c
+# B
+docker exec "dsv41-$backend-decode" tmux send-keys -t decode C-c
+```
+
+同一配置可在原容器中重做第 4 步。容器内交互调试先执行 `source /workspace/pd/env.sh`。源码在 `/workspace/pypto-serving`，SDK 在 `/workspace/sdk`，版本记录在 `/workspace/pd/versions.json`。
+
+## DeepSeek V4 Flash · 12 月 21 日与 12 月 11 日镜像
+
+原生 HCCS 选择 12 月 21 日版，Mooncake / RoCE 选择 12 月 11 日版。均使用 DeepSeek V4 Flash DSpark K5 W8A8 权重，P、D 和 Router 使用同一标签。这两版的 **Router 在 B 机的独立容器中运行**。
 
 | 角色 | 主机 | Attention DP × TP | MoE EP | LM-head TP | 每节点序列数 | 每节点每步 token 数 |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -38,7 +190,7 @@ PyPTO Serving 是一个轻量级本地推理框架，可在昇腾 NPU 上通过 
 
 <a name="native-hccs"></a>
 
-## 原生 HCCS 部署
+## V4 Flash · 原生 HCCS 部署
 
 这套镜像用于同一 SuperPoD 内的两台 ARM64 昇腾 A3 主机，每台 16 张卡，运行 DeepSeek V4 Flash DSpark K5。P 通过 Simpler Fabric V2 映射 D 的 HBM，以 ACL 异步 D2D 写入 KV。配置中显式选择 `hccs`，不会自动切到 Mooncake。两端需要支持 Fabric V2 的驱动、支持 pidfd 的 Linux 和同一份 W8A8 模型。镜像不含模型权重、宿主机驱动、私钥或压测数据。
 
@@ -57,7 +209,6 @@ Prefill ======== KV over Fabric V2 / HCCS ==========> Decode
   pd/                              run, bin/, components.env, versions.json
   versions/                        optional component overrides
 ```
-
 
 镜像内已编译 PyPTO 和 Simpler，包含 CANN 9.1.0、Git、Vim、curl、top、tmux 和 OpenSSL。使用 [Serving #491](https://github.com/hw-native-sys/pypto-serving/pull/491) 实测的五文件 Lib 兼容补丁，已应用在内置 Lib，原补丁见 `/workspace/pd/compat/dspark.patch`。不要重复应用。默认开启 JIT 缓存，模型首次启动仍需要编译算子和加载权重。
 
@@ -152,7 +303,7 @@ docker exec dsv4-decode tmux send-keys -t decode C-c
 
 <a name="mooncake-roce"></a>
 
-## Mooncake / RoCE 部署
+## V4 Flash · Mooncake / RoCE 部署
 
 ### 部署拓扑与组件版本
 
@@ -269,200 +420,4 @@ curl --noproxy '*' -fsSN http://127.0.0.1:8110/v1/chat/completions \
   -d '{"model":"dsv4","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32,"stream":true}'
 ```
 
-### 3. 在容器内升级组件
-
-镜像内置的 Serving 位于 `/workspace/pypto-serving`，Lib 位于其 `pypto-lib/` 子目录。版本记录见 `/workspace/pd/versions.json`。把新的代码检出目录和运行环境放在 `/workspace/versions` 下，并在对应容器的 shell 中执行以下命令。
-
-```bash
-mkdir -p /workspace/versions
-cp /workspace/pd/components.env /workspace/versions/components.next.env
-```
-
-#### Serving 与 Lib 子模块
-
-克隆所需的 Serving 版本，并初始化该版本固定的 Lib 提交。以下命令以发布分支为例。
-
-```bash
-next_serving=/workspace/versions/serving-next
-git clone --branch dsv4-a3-ready https://github.com/sjduan/pypto-serving.git "$next_serving"
-git -C "$next_serving" submodule update --init pypto-lib
-```
-
-若要在此 Serving 版本上验证另一版 Lib，从 Lib 的远程仓库获取兼容版本。将 `LIB_REF` 设为待验证的分支、标签或完整提交 SHA。
-
-```bash
-git -C "$next_serving/pypto-lib" fetch origin "$LIB_REF"
-git -C "$next_serving/pypto-lib" checkout --detach FETCH_HEAD
-```
-
-在 `components.next.env` 中设置 `SERVING_CHECKOUT=/workspace/versions/serving-next`。启动脚本会从该检出目录下加载 Lib。
-
-#### PyPTO、Simpler 与 PTO-ISA
-
-检出所需的 PyPTO 版本 `PYPTO_REF`，并初始化它的 Simpler 子模块。若要更新 Simpler，请选择固定了目标 Simpler 提交的 PyPTO 版本。Simpler 的 A2/A3 构建会按 `pto_isa.pin` 选择 PTO-ISA。
-
-```bash
-next_sdk=/workspace/versions/sdk-next
-mkdir -p "$next_sdk"
-git clone https://github.com/hw-native-sys/pypto.git "$next_sdk/pypto"
-git -C "$next_sdk/pypto" checkout --detach "$PYPTO_REF"
-git -C "$next_sdk/pypto" submodule update --init --recursive runtime
-```
-
-在新的 Python 3.11 环境中，按 [SDK 安装指南](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/get-started/installation.md) 构建并安装 PyPTO 与 Simpler 的 `build_package_a2a3` 包。该环境还需包含 Serving 的运行时依赖和匹配的原生 `_task_interface` 模块。在 `components.next.env` 中将 `PYPTO_CHECKOUT`、`SIMPLER_CHECKOUT`、`PTO_ISA_CHECKOUT` 和 `RUNTIME_VENV` 指向对应的检出目录和安装完成的环境。若继续使用当前编译器，将 `PTOAS_VENV` 指向其现有目录。
-
-#### PTOAS
-
-将兼容 ARM64 和 Python 3.11 的 wheel 装到独立环境中。在 `components.next.env` 中设置 `PTOAS_VENV=/workspace/versions/ptoas-next`。
-
-```bash
-next_ptoas=/workspace/versions/ptoas-next
-/workspace/pd/run python -m venv --without-pip "$next_ptoas"
-/workspace/pd/run python -m pip --python "$next_ptoas" install /path/to/ptoas-aarch64.whl
-```
-
-#### 启用新版本或回滚
-
-使用候选配置检查所选工具和模块的导入路径。运行中的服务会继续使用当前配置，下次启动时再加载新配置。
-
-```bash
-export PD_COMPONENTS_FILE=/workspace/versions/components.next.env
-/workspace/pd/run pypto-serving --help
-/workspace/pd/run python -c 'import pypto, _task_interface, ptoas; print(pypto.__file__, _task_interface.__file__, ptoas.__file__)'
-/workspace/pd/run ptoas --version
-unset PD_COMPONENTS_FILE
-```
-
-等在途请求处理完毕并停止受影响的服务，然后在对应容器中应用候选配置。使用原来的启动命令重启服务，检查服务就绪状态并验证一次生成请求。Router、Prefill 和 Decode 需使用同一版本的 PD 协议。
-
-```bash
-cp /workspace/pd/components.env /workspace/versions/components.previous.env
-cp /workspace/versions/components.next.env /workspace/pd/components.env
-```
-
-回滚时，停止受影响的服务，将 `components.previous.env` 恢复到 `/workspace/pd/components.env`，再重启服务。配置和组件更新在服务或容器重启后仍然有效。替换容器前，请把配置保存在 versions 卷里。JIT 卷用于保留已编译的算子。
-
-[PD 部署指南](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/user-guide/pd-disaggregation.md)
-
-## 仓库结构
-
-```text
-pypto_serving/
-  cli/                         pypto-serving 命令行实现
-  config/                      运行时、生成和并行配置
-  serving/                     引擎、调度器、KV 缓存、HTTP 服务和工作进程
-  model/                       模型加载、公共运行时及 Qwen、DeepSeek 接入
-  worker/                      用于 NPU 任务下发的 Simpler 工作进程封装
-  tools/profile/               Chrome Trace 性能分析支持
-pypto-lib/                     提供各模型 PyPTO 算子的子模块
-scripts/
-  convert_deepseek_v4_to_w8a8.py  DeepSeek V4 权重转换工具
-tests/                         主机端单元测试和 CI 的 NPU 精度检查
-```
-
-## 快速验证
-
-克隆仓库后，初始化算子子模块并安装 Serving。
-
-```bash
-git submodule update --init --recursive
-python -m pip install --no-deps -e .
-```
-
-查看命令行帮助。
-
-```bash
-pypto-serving --help
-```
-
-## NPU 离线生成
-
-通过 `pypto-serving` 命令可在本地离线生成。离线生成与在线服务共用引擎、调度器、工作进程和 KV 缓存，无需监听端口。
-
-```bash
-pypto-serving \
-  --model /path/to/Qwen3-14B \
-  --platform a2a3 \
-  --device 0 \
-  --max-model-len 512 \
-  --prompt 'Huawei is' \
-  --generate-config '{"max_new_tokens": 5}'
-```
-
-以下示例在八张 NPU 上运行 DeepSeek V4 Flash W8A8 离线生成。
-
-```bash
-pypto-serving \
-  --model /path/to/dsv4-flash-w8a8 \
-  --devices 0,1,2,3,4,5,6,7 \
-  --dp 8 --ep 8 \
-  --max-model-len 512 \
-  --long-prefill-token-threshold 2048 \
-  --prompt 'Huawei is' \
-  --generate-config '{"max_new_tokens": 20}' \
-  --no-enable-prefix-caching \
-  --num-speculative-tokens 1
-```
-
-重复传入 `--prompt` 可启用离线连续批处理。添加 `--profile` 可采集生成阶段的性能数据。
-
-## HTTP 服务（兼容 OpenAI API）
-
-使用多进程 worker 启动 HTTP 服务。
-
-```bash
-pypto-serving \
-  --model /path/to/Qwen3-14B \
-  --backend npu \
-  --platform a2a3 \
-  --device 0 \
-  --max-model-len 512 \
-  --port 8899
-```
-
-服务日志打印 `Application startup complete` 后，即可发送生成请求。
-
-```bash
-# 健康检查
-curl --noproxy "*" http://127.0.0.1:8899/health
-
-# 文本生成
-curl --noproxy "*" http://127.0.0.1:8899/v1/completions \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Huawei is", "max_tokens": 32, "temperature": 0.0}'
-
-# 流式生成
-curl --noproxy "*" http://127.0.0.1:8899/v1/completions \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Huawei is", "max_tokens": 32, "stream": true}'
-
-# 对话生成
-curl --noproxy "*" http://127.0.0.1:8899/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "What is 1+1?"}], "max_tokens": 32}'
-```
-
-请求省略采样字段时，所有模型均使用服务端 `GenerateConfig` 的默认值，即 `temperature=0.0`（贪心解码）和 `top_p=1.0`。可在单个请求中覆盖，也可在启动服务时通过 `--generate-config` 设置。
-
-## 本地监控
-
-服务进程通过 `/metrics` 暴露 Prometheus 文本格式的累计引擎指标，通过 `/metrics/json` 提供结构化的 JSON 指标。`vllm:` 指标族可供现有 vLLM 仪表盘使用。指标涵盖请求延迟、token 流量和吞吐统计、调度队列、KV 缓存用量、前缀缓存命中、请求结果，以及 MTP/DSpark 草稿的接受情况、接受长度和推测解码回退。
-
-如需本地仪表盘和 SQLite 历史记录，可从仓库根目录启动监控工具。
-
-```bash
-python -m tools.monitor \
-  --target http://127.0.0.1:8899 \
-  --port 9090
-```
-
-打开 <http://127.0.0.1:9090>。数据保留、数据库和时区选项见 [`tools/monitor/README.md`](tools/monitor/README.md)。
-
-## 说明
-
-- 模型、设备和运行时选项均通过 CLI 传入。运行 `pypto-serving --help` 可查看当前安装版本的参数，详见 `docs/cli-reference/pypto-serving.md`。
-- 并行服务的说明见 `docs/user-guide/parallel.md`。
-- DeepSeek V4 权重准备流程见 [MTP 模型指南](docs/models/deepseek-v4/mtp.md#checkpoint-conversion)。
-- 算子编译产物位于 `build_output/`，Git 会忽略该目录。
-- 当前 Python 环境需能访问 PyPTO、CANN、torch、safetensors、transformers 和本机昇腾运行时。
-- Serving wheel 与 `pypto-lib/` 算子子模块分别提供。以可编辑模式安装 Serving 时会自动找到算子子模块。使用其他安装方式时，请在加载模型前将 `PYPTO_LIB_ROOT` 指向 `pypto-lib` 的检出根目录。
+[12 月 11 日镜像的组件升级与回滚说明](https://github.com/sjduan/pypto-serving/blob/8265aaa222cf1f57bed663f54bfbaf97a9933dc6/README.md#3-在容器内升级组件)

@@ -1,35 +1,186 @@
-# pypto-serving
+# PyPTO Serving · Two-host PD images for Ascend A3
 
-[简体中文](https://github.com/sjduan/pypto-serving/blob/main/README.md) · **English**
+[简体中文](https://github.com/sjduan/pypto-serving/blob/main/README.md) · **English** · [GitHub Container Registry](https://github.com/sjduan/pypto-serving/pkgs/container/pypto-serving-pd) · [Project documentation](https://github.com/hw-native-sys/pypto-serving/tree/main/docs)
 
-PyPTO Serving is a small local inference stack for running Qwen3-14B and DeepSeek V4 generation with PyPTO kernels on Ascend NPUs. It includes an installable Python package, model executor integrations and CLI entry points.
+<a name="heterogeneous-prefilldecode-deployment"></a>
 
-## Documentation
+## Choose an image
 
-The external documentation lives under [`docs/`](docs/index.md). Start with:
+These three releases target two Linux ARM64 Ascend A3 hosts with 16 NPUs each. A runs Prefill and B runs Decode. Use the same image tag and checkpoint on both hosts.
 
-- [Installation](docs/get-started/installation.md)
-- [Quickstart](docs/get-started/quickstart.md)
-- [Online Serving](docs/user-guide/online-serving.md)
-- [Heterogeneous Prefill/Decode Deployment](#heterogeneous-prefilldecode-deployment)
-- [CLI Reference](docs/cli-reference/pypto-serving.md)
-- [Models](docs/models/index.md)
+| Model | Image tag | Transport | DDR per node in this guide | Router |
+| --- | --- | --- | ---: | --- |
+| **DeepSeek V4.1 Flash** | `v41-a3-20261225-bf9dfa14` | [Native HCCS (default)](#v41-hccs) · [Mooncake / RoCE](#v41-mooncake) | 800 GB | A · 19460 |
+| DeepSeek V4 Flash | `20261221-hccs-fb8a9b75-arm64` | [Native HCCS](#native-hccs) | Off | B · 8110 |
+| DeepSeek V4 Flash | `20261211-60a525f-lib8184e6d-arm64` | [Mooncake / RoCE](#mooncake-roce) | 800 GB | B · 8110 |
 
-## Heterogeneous Prefill/Decode Deployment
+**One V4.1 image supports both transports.** Generate the configuration with `pd-init`, launch services with `dsv41-pd`, and send requests to model `dsv41`. The two V4 releases below use `dsv4-pd` and model `dsv4`.
 
-[Native HCCS](#native-hccs) · [Mooncake / RoCE](#mooncake-roce)
+## DeepSeek V4.1 Flash on two A3 hosts
 
-Choose a single backend and image tag for all three roles. Both use the same service commands.
+| Role | Host | Parallelism | Max sequences per node | HTTP | Control |
+| --- | --- | --- | ---: | ---: | ---: |
+| Prefill | A | DP4 × TP4, EP16 | 32 | 19461 | 29461 (HCCS) |
+| Decode | B | DP16 × TP1, EP16, K5, FusedMoE | 64 | 19462 | 29462 |
+| Router | A, inside the Prefill container | Capacity 256, up to 32 in-flight Prefill requests | — | 19460 | — |
 
-| Network | Image tag | Default DDR per node |
-| --- | --- | --- |
-| Fabric V2 / HCCS | `20261221-hccs-fb8a9b75-arm64` | OFF |
-| Mooncake / RoCE | `20261211-60a525f-lib8184e6d-arm64` | 800 GB |
+- Both nodes use `DeepSeek-V4.1-Flash-1017-w8a8` with a 1,048,576-token context, prefix caching, bounded replay, asynchronous scheduling and device Engram. Prefill uses 8,192 tokens per DP group per step, 32,768 across the node, an 8,192-token per-request threshold and 0.97 HBM utilization.
+- This guide sets `PD_DDR_BYTES=800000000000` for both HCCS and Mooncake, giving **800 GB each to P and D**. Omitting the variable selects the published image’s built-in 512 GB. Allow about 934 GiB per host for DDR and shared Engram data (about 189 GiB) combined, plus headroom for weight conversion and the runtime. The private 1 TiB shared-memory limit below is allocated on demand. To disable DDR, set `PD_DDR_BYTES` to `0` on both hosts when creating the containers.
+- The image includes Serving [`bf9dfa14`](https://github.com/sjduan/pypto-serving/commit/bf9dfa1418acb3c509b1c674f0d63a7c07e26d25), Lib `5c979fab`, PyPTO `6f78f874`, Simpler `10d60254`, PTOAS 0.80, CANN 9.1.0 and Mooncake. Supply the host driver and weights separately. Restrict HTTP and control ports to a trusted network.
+- **Validation scope.** The checks covered both provider configurations, module imports, mutual TLS for HCCS, compilation and cache reload for P/D graphs, and Router startup and shutdown. A two-host inference run with real weights is still pending for this image. Use step 4 to verify handoff and generation on your cluster.
 
-Both DeepSeek V4 Flash DSpark K5 images run on two ARM64 Ascend A3 hosts with
-16 NPUs each. Use the same W8A8 checkpoint and PD configuration on
-both hosts. The image bundles Serving, Lib, PyPTO, Simpler, PTOAS, Mooncake,
-CANN, and common tools including Git, Vim, and tmux.
+### 1. Pull the image
+
+Run this in Bash on both hosts. On a managed cluster, request devices through the local queue before the device steps in section 3 and keep the allocation until shutdown.
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:v41-a3-20261225-bf9dfa14
+docker pull "$PD_IMAGE"
+docker run --rm --network none "$PD_IMAGE" cat /workspace/pd/versions.json
+```
+
+The published digest is `sha256:11730b8b85e66da13ffed709a408fbf8641cb83a5c4ec6ea8eafe922125965cd`. The GHCR reference works directly, without the local tag shown inside the image.
+
+### 2. Choose one transport
+
+Run the following once on a trusted host. Replace the sample addresses with the two reachable IPv4 addresses. Keep `PD_IMAGE` from step 1 and generate each deployment in a fresh directory.
+
+```bash
+P_IP=192.0.2.10
+D_IP=192.0.2.20
+BOOT=$(mktemp -d "$HOME/dsv41-bootstrap.XXXXXX")
+echo "$BOOT"
+```
+
+<a name="v41-hccs"></a>
+
+#### Option A · Native HCCS (default)
+
+Use two hosts in the same SuperPoD with Fabric V2 capable drivers and Linux pidfd support. P maps D's HBM and writes KV data over HCCS. Allow the two control endpoints on ports 29461 and 29462 to communicate. `pd-init` defaults to `--provider hccs`. The launcher sets `HCCL_INTER_HCCS_DISABLE=FALSE`.
+
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$BOOT:/out" "$PD_IMAGE" pd-init "$P_IP" "$D_IP" /out
+```
+
+Distribute the same `$BOOT/pd.json` to `$HOME/dsv41-hccs/` on both hosts. Use a secure channel to copy **only `$BOOT/prefill/` to A and only `$BOOT/decode/` to B** under that directory, retaining the role names. Each role directory contains `ca.pem`, `cert.pem` and `key.pem`. Keep each private key at mode 600. Both peers must use the same CA and the certificate SANs must match the configured IPs. Use `backend=hccs` in step 3.
+
+<a name="v41-mooncake"></a>
+
+#### Option B · Mooncake / RoCE
+
+Check NPU RoCE interfaces, device IPs and routing on both hosts. Allow dynamic Mooncake ports and the Decode control endpoint on 29462. Mooncake is included. The launcher sets `HCCL_INTRA_ROCE_ENABLE=1` and defaults the HCCL host and NPU socket port ranges to `auto`.
+
+```bash
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v "$BOOT:/out" "$PD_IMAGE" pd-init "$P_IP" "$D_IP" /out --provider mooncake
+```
+
+Copy only the generated `$BOOT/pd.json` to `$HOME/dsv41-mooncake/` on both hosts. Omit HCCS credentials. Set `backend=mooncake` in step 3.
+
+**Switching transports.** Complete step 5 first. Generate and distribute a fresh configuration in a new directory using step 2, then create the corresponding containers in step 3. The `pd.provider` field in `pd.json` selects the transport. Changing only an environment variable or container name leaves that field unchanged.
+
+### 3. Create the containers and check the configuration
+
+Run the block on each host. Set `backend` to the choice from step 2, use `role=prefill` on A and `role=decode` on B, and adjust `MODEL` to the local checkpoint directory. The example expects devices 0–15 to be assigned to this deployment. Adapt the driver mounts to your host.
+
+```bash
+PD_IMAGE=ghcr.io/sjduan/pypto-serving-pd:v41-a3-20261225-bf9dfa14
+backend=hccs
+role=prefill
+PD_DIR="$HOME/dsv41-$backend"
+MODEL=/mnt/data/models/DeepSeek-V4.1-Flash-1017-w8a8
+node="dsv41-$backend-$role"
+
+(
+  set -eu
+  test -r "$MODEL/config.json"
+  test -s "$PD_DIR/pd.json"
+  devices=(--device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc)
+  for i in {0..15}; do devices+=(--device "/dev/davinci$i"); done
+  mounts=(--mount "type=bind,src=$PD_DIR/pd.json,dst=/config/pd.json,readonly")
+  for path in /usr/local/Ascend/driver/lib64 /usr/local/Ascend/driver/version.info \
+    /etc/ascend_install.info /etc/hccn.conf /usr/local/dcmi \
+    /usr/local/Ascend/driver/tools/hccn_tool /usr/local/bin/npu-smi; do
+    [[ ! -e "$path" ]] || mounts+=(--mount "type=bind,src=$path,dst=$path,readonly")
+  done
+  if [[ "$backend" == hccs ]]; then
+    for f in ca.pem cert.pem key.pem; do test -r "$PD_DIR/$role/$f"; done
+    mounts+=(--mount "type=bind,src=$PD_DIR/$role,dst=/config/tls,readonly")
+  fi
+  docker run -d --init --name "$node" --network host --ipc private --shm-size 1t \
+    --cap-add IPC_LOCK --cap-add SYS_NICE --ulimit memlock=-1:-1 \
+    "${devices[@]}" "${mounts[@]}" \
+    --mount "type=bind,src=$MODEL,dst=/models/DeepSeek-V4.1-Flash-1017-w8a8,readonly" \
+    -v "$node-jit:/var/cache/pypto" -v "$node-state:/root/.local/state" \
+    -e PD_DDR_BYTES=800000000000 "$PD_IMAGE"
+  docker exec -e PD_CHECK_ONLY=1 "$node" /workspace/pd/run dsv41-pd "$role"
+)
+```
+
+Look for `HOST_CONFIG_OK` on both hosts. With the HCCS settings above, expect `hccs prefill 4 4 32 800000000000` on A and `hccs decode 16 1 64 800000000000` on B. For RoCE the provider should be `mooncake`. At this point the containers are running and the configuration and dependencies have been checked. The models start in step 4.
+
+### 4. Start the services and verify P → D
+
+Keep the Bash variables from step 3. Set `backend` and `role` again if you reconnect. The first start compiles operators and loads weights. Each service runs in a separate tmux session inside its container with `ASCEND_GLOBAL_LOG_LEVEL=3` by default.
+
+**Start Decode on B first.**
+
+```bash
+docker exec "dsv41-$backend-decode" tmux new-session -d -s decode \
+  '/workspace/pd/run dsv41-pd decode >> /workspace/decode.log 2>&1'
+```
+
+**Then start Prefill and the Router on A.**
+
+```bash
+docker exec "dsv41-$backend-prefill" tmux new-session -d -s prefill \
+  '/workspace/pd/run dsv41-pd prefill >> /workspace/prefill.log 2>&1'
+docker exec "dsv41-$backend-prefill" tmux new-session -d -s router \
+  '/workspace/pd/run dsv41-pd router >> /workspace/router.log 2>&1'
+```
+
+Inspect each model log on its host.
+
+```bash
+docker exec "dsv41-$backend-$role" tail -n 60 "/workspace/$role.log"
+```
+
+Check the Router on A. HTTP 503 and `no_replicas` can occur during initialization. Wait for `status=ok`, `replicas_ready=2` and `compatible_pairs=1` before sending a request.
+
+```bash
+docker exec "dsv41-$backend-prefill" tail -n 30 /workspace/router.log
+curl --noproxy '*' -sS http://127.0.0.1:19460/health
+```
+
+Use the Router on A for this streaming check. Thinking is enabled by default. The example requests high reasoning effort, temperature zero and normal EOS handling.
+
+```bash
+curl --noproxy '*' -fsSN http://127.0.0.1:19460/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"dsv41","temperature":0,"reasoning_effort":"high","messages":[{"role":"user","content":"What is 7 plus 2?"}],"max_tokens":256,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Verify the reasoning stream, the answer 9, a normal finish reason, `usage` and the final `[DONE]`. If the health check passes but the first request fails, check certificates, control ports and Fabric mappings for HCCS, or RoCE interfaces and ports for Mooncake.
+
+### 5. Stop and restart
+
+Stop new traffic and drain in-flight requests. Confirm transfers, source page references and D reservations have retired. Run the following commands **one at a time** in Router → P → D order. Check the corresponding `/workspace/<role>.log` and wait for each session to exit. Confirm P released its mappings of D before stopping D. Check processes and device ownership if cleanup times out.
+
+```bash
+# A
+docker exec "dsv41-$backend-prefill" tmux send-keys -t router C-c
+# A
+docker exec "dsv41-$backend-prefill" tmux send-keys -t prefill C-c
+# B
+docker exec "dsv41-$backend-decode" tmux send-keys -t decode C-c
+```
+
+For the same configuration, repeat step 4 in the existing containers. For interactive debugging run `source /workspace/pd/env.sh` inside the container. The code is under `/workspace/pypto-serving`, the SDK under `/workspace/sdk`, and version metadata in `/workspace/pd/versions.json`.
+
+## DeepSeek V4 Flash · December 21 and December 11 images
+
+Use the December 21 image for HCCS or the December 11 image for Mooncake / RoCE. Both use the DeepSeek V4 Flash DSpark K5 W8A8 checkpoint. Keep the same tag on P, D and the Router. On these two releases, **the Router runs in its own container on B**.
 
 | Role | Host | Attention DP × TP | MoE EP | LM-head TP | Sequences per node | Tokens per step per node |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -39,7 +190,7 @@ CANN, and common tools including Git, Vim, and tmux.
 
 <a name="native-hccs"></a>
 
-## Native HCCS deployment
+## V4 Flash · Native HCCS deployment
 
 Use two ARM64 Ascend A3 hosts in the same SuperPoD with 16 NPUs each, a Fabric V2 capable driver, Linux with pidfd support and the same DeepSeek V4 Flash DSpark K5 W8A8 checkpoint. Prefill maps the Decode HBM through Simpler Fabric V2 and issues asynchronous ACL D2D writes. The explicit `hccs` provider has no Mooncake fallback. Model weights, host drivers, private keys and benchmark data are excluded.
 
@@ -58,7 +209,6 @@ Prefill ======== KV over Fabric V2 / HCCS ==========> Decode
   pd/                              run, bin/, components.env, versions.json
   versions/                        optional component overrides
 ```
-
 
 The image includes compiled PyPTO and Simpler, CANN 9.1.0, Git, Vim, curl, top, tmux and OpenSSL. It uses the five-file Lib compatibility patch tested with [Serving #491](https://github.com/hw-native-sys/pypto-serving/pull/491). The patch in `/workspace/pd/compat/dspark.patch` is already applied to the bundled Lib. The JIT cache is enabled by default. The first model start still compiles kernels and loads weights.
 
@@ -153,7 +303,7 @@ Stage any upgrades in `/workspace/versions`, then copy and adjust `/workspace/pd
 
 <a name="mooncake-roce"></a>
 
-## Mooncake / RoCE deployment
+## V4 Flash · Mooncake / RoCE deployment
 
 ### Deployment and version layout
 
@@ -286,233 +436,4 @@ curl --noproxy '*' -fsSN http://127.0.0.1:8110/v1/chat/completions \
   -d '{"model":"dsv4","messages":[{"role":"user","content":"What is 1+1?"}],"max_tokens":32,"stream":true}'
 ```
 
-### 3. Upgrade the components inside the container
-
-The baked Serving tree is at `/workspace/pypto-serving` with Lib in
-`pypto-lib/`. The version record is `/workspace/pd/versions.json`. Use
-`/workspace/versions` for new checkouts and environments. Run the following
-commands in a shell inside the relevant container.
-
-```bash
-mkdir -p /workspace/versions
-cp /workspace/pd/components.env /workspace/versions/components.next.env
-```
-
-#### Serving and its Lib submodule
-
-Clone the desired Serving ref and initialize the Lib commit recorded by that
-ref. The command below uses the release branch as an example.
-
-```bash
-next_serving=/workspace/versions/serving-next
-git clone --branch dsv4-a3-ready https://github.com/sjduan/pypto-serving.git "$next_serving"
-git -C "$next_serving" submodule update --init pypto-lib
-```
-
-To try a different Lib revision with that Serving checkout, fetch the
-compatible ref from the Lib remote. `LIB_REF` is the Lib branch, tag, or full
-commit to qualify.
-
-```bash
-git -C "$next_serving/pypto-lib" fetch origin "$LIB_REF"
-git -C "$next_serving/pypto-lib" checkout --detach FETCH_HEAD
-```
-
-Set `SERVING_CHECKOUT=/workspace/versions/serving-next` in
-`components.next.env`. The launcher resolves Lib within that checkout.
-
-#### PyPTO, Simpler, and PTO-ISA
-
-For PyPTO, check out the desired `PYPTO_REF` and initialize its Simpler
-submodule. For a Simpler change, choose a PyPTO ref that pins the desired
-Simpler commit. The Simpler A2/A3 build takes PTO-ISA from its `pto_isa.pin`.
-
-```bash
-next_sdk=/workspace/versions/sdk-next
-mkdir -p "$next_sdk"
-git clone https://github.com/hw-native-sys/pypto.git "$next_sdk/pypto"
-git -C "$next_sdk/pypto" checkout --detach "$PYPTO_REF"
-git -C "$next_sdk/pypto" submodule update --init --recursive runtime
-```
-
-Build and install the PyPTO and `build_package_a2a3` Simpler packages in a
-new Python 3.11 environment using the [SDK installation guide](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/get-started/installation.md).
-Include Serving's runtime dependencies and the matching native `_task_interface`
-in that environment. Set `PYPTO_CHECKOUT`, `SIMPLER_CHECKOUT`,
-`PTO_ISA_CHECKOUT`, and `RUNTIME_VENV` in `components.next.env` to the
-checkouts and installed environment produced by the build. To keep the
-current compiler, set `PTOAS_VENV` to its existing directory.
-
-#### PTOAS
-
-Use a compatible ARM64 Python 3.11 wheel in its own environment. Set
-`PTOAS_VENV=/workspace/versions/ptoas-next` in `components.next.env`.
-
-```bash
-next_ptoas=/workspace/versions/ptoas-next
-/workspace/pd/run python -m venv --without-pip "$next_ptoas"
-/workspace/pd/run python -m pip --python "$next_ptoas" install /path/to/ptoas-aarch64.whl
-```
-
-#### Activate or roll back
-
-Use the candidate file to check the selected tools and import paths. The
-active service keeps its original settings until its next start.
-
-```bash
-export PD_COMPONENTS_FILE=/workspace/versions/components.next.env
-/workspace/pd/run pypto-serving --help
-/workspace/pd/run python -c 'import pypto, _task_interface, ptoas; print(pypto.__file__, _task_interface.__file__, ptoas.__file__)'
-/workspace/pd/run ptoas --version
-unset PD_COMPONENTS_FILE
-```
-
-Drain and stop the affected services, then apply the candidate on their
-containers. Use the same service start commands and verify readiness and a
-generation request. Run Router, Prefill, and Decode with the same PD protocol.
-
-```bash
-cp /workspace/pd/components.env /workspace/versions/components.previous.env
-cp /workspace/versions/components.next.env /workspace/pd/components.env
-```
-
-For rollback, stop the affected services, restore `components.previous.env`
-to `/workspace/pd/components.env`, and restart them. The configuration and
-component changes survive service and container restarts. Before replacing
-a container, retain its configuration in the versions volume. The JIT
-volume retains compiled kernels.
-
-[PD deployment guide](https://github.com/sjduan/pypto-serving/blob/60a525f294e6f691d56e75c3cb682ea71fc5befe/docs/user-guide/pd-disaggregation.md)
-
-## Layout
-
-```text
-pypto_serving/
-  cli/                         pypto-serving CLI implementation
-  config/                      runtime, generation, and parallel configuration
-  serving/                     engine, scheduler, KV cache, HTTP server, workers
-  model/                       loading, common runtime, Qwen, and DeepSeek integrations
-  worker/                      Simpler worker wrapper for NPU dispatch
-  tools/profile/               Chrome-trace profiling support
-pypto-lib/                     submodule providing model-specific PyPTO kernels
-scripts/
-  convert_deepseek_v4_to_w8a8.py  DeepSeek V4 checkpoint converter
-tests/                         host-side unit tests and CI NPU accuracy guards
-```
-
-## Quick Checks
-
-Initialize the kernel submodule after cloning:
-
-```bash
-git submodule update --init --recursive
-python -m pip install --no-deps -e .
-```
-
-Show CLI help:
-
-```bash
-pypto-serving --help
-```
-
-## NPU Generation (offline)
-
-Offline generation runs through the same engine as serving (scheduler, worker process, KV cache) from the `pypto-serving` CLI, without opening a port:
-
-```bash
-pypto-serving \
-  --model /path/to/Qwen3-14B \
-  --platform a2a3 \
-  --device 0 \
-  --max-model-len 512 \
-  --prompt 'Huawei is' \
-  --generate-config '{"max_new_tokens": 5}'
-```
-
-DeepSeek V4 Flash W8A8 offline generation on eight devices:
-
-```bash
-pypto-serving \
-  --model /path/to/dsv4-flash-w8a8 \
-  --devices 0,1,2,3,4,5,6,7 \
-  --dp 8 --ep 8 \
-  --max-model-len 512 \
-  --long-prefill-token-threshold 2048 \
-  --prompt 'Huawei is' \
-  --generate-config '{"max_new_tokens": 20}' \
-  --no-enable-prefix-caching \
-  --num-speculative-tokens 1
-```
-
-Repeat `--prompt` for offline continuous batching. Add `--profile` to capture the generation window.
-
-## HTTP Serving (OpenAI-compatible API)
-
-Start the serving server with a multiprocess worker:
-
-```bash
-pypto-serving \
-  --model /path/to/Qwen3-14B \
-  --backend npu \
-  --platform a2a3 \
-  --device 0 \
-  --max-model-len 512 \
-  --port 8899
-```
-
-Send a generation request after the server logs `Application startup complete`:
-
-```bash
-# Health check
-curl --noproxy "*" http://127.0.0.1:8899/health
-
-# Completion
-curl --noproxy "*" http://127.0.0.1:8899/v1/completions \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Huawei is", "max_tokens": 32, "temperature": 0.0}'
-
-# Streaming
-curl --noproxy "*" http://127.0.0.1:8899/v1/completions \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Huawei is", "max_tokens": 32, "stream": true}'
-
-# Chat completion
-curl --noproxy "*" http://127.0.0.1:8899/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "What is 1+1?"}], "max_tokens": 32}'
-```
-
-Requests that omit sampling fields use the server-wide `GenerateConfig`
-defaults for every model: `temperature=0.0` (greedy decoding) and `top_p=1.0`.
-Override them per request or with `--generate-config` when starting the server.
-
-## Local Monitoring
-
-The serving process exposes cumulative engine metrics at `/metrics` in
-Prometheus text format, including `vllm:` families for existing vLLM dashboards,
-and at `/metrics/json` as structured JSON. Metrics cover
-request latency, token traffic and throughput inputs, scheduler queues, KV cache
-usage, prefix-cache hits, request outcomes, and MTP/DSpark draft acceptance,
-acceptance length, and speculation fallbacks.
-
-For a self-contained local dashboard with SQLite history, start the companion
-tool from the repository root:
-
-```bash
-python -m tools.monitor \
-  --target http://127.0.0.1:8899 \
-  --port 9090
-```
-
-Open <http://127.0.0.1:9090>. See
-[`tools/monitor/README.md`](tools/monitor/README.md) for retention, database, and
-timezone options.
-
-## Notes
-
-- All model/device/runtime options are passed via CLI arguments. Run `pypto-serving --help` for the exact arguments available in the installed package. See `docs/cli-reference/pypto-serving.md` for the documented reference.
-- Parallel serving notes live in `docs/user-guide/parallel.md`.
-- DeepSeek V4 checkpoint preparation lives in [the MTP model guide](docs/models/deepseek-v4/mtp.md#checkpoint-conversion).
-- Generated kernel artifacts are written under `build_output/` and are ignored by git.
-- This repository expects PyPTO, CANN, torch, safetensors, transformers, and the local Ascend runtime environment to be available in the active Python environment.
-- `pypto-lib/` is not included in the wheel. An editable checkout discovers its kernel submodule automatically; for any other installation, set `PYPTO_LIB_ROOT` to the root of a `pypto-lib` checkout before loading a model.
+[Component upgrades and rollback for the December 11 image](https://github.com/sjduan/pypto-serving/blob/8265aaa222cf1f57bed663f54bfbaf97a9933dc6/README.en.md#3-upgrade-the-components-inside-the-container)
